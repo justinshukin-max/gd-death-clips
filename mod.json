@@ -5,7 +5,7 @@
 	},
 	"id": "deathclips.discord-death-clips",
 	"name": "Discord Death Clips",
-	"version": "v1.0.0",
+	"version": "v1.0.1",
 	"developer": "DeathClips",
 	"description": "Records your last few seconds of gameplay and posts a clip to Discord whenever you die.",
 	"settings": {

@@ -82,9 +82,22 @@ static std::string jsonEscape(std::string const& s) {
     return o;
 }
 
-static void sendToDiscord(DeathInfo info, std::vector<uint8_t> gif) {
+static void notify(std::string const& msg, NotificationIcon icon = NotificationIcon::Info) {
+    log::info("{}", msg);
+    queueInMainThread([msg, icon] { Notification::create(msg, icon, 2.5f)->show(); });
+}
+
+static std::string webhookUrl() {
     auto url = Mod::get()->getSettingValue<std::string>("webhook-url");
+    while (!url.empty() && (url.back() == ' ' || url.back() == '*' || url.back() == '\n' || url.back() == '\r')) url.pop_back();
+    while (!url.empty() && (url.front() == ' ' || url.front() == '*')) url.erase(url.begin());
+    return url;
+}
+
+static void sendToDiscord(DeathInfo info, std::vector<uint8_t> gif) {
+    auto url = webhookUrl();
     if (url.empty()) return;
+    notify(fmt::format("Uploading clip ({} KB)...", gif.size() / 1024));
 
     int best = std::max(info.oldBest, info.percent);
     std::string title = info.newBest
@@ -113,8 +126,12 @@ static void sendToDiscord(DeathInfo info, std::vector<uint8_t> gif) {
 
     auto& holder = g_holders[g_holderIdx++ % g_holders.size()];
     holder.spawn(req.post(url), [](web::WebResponse res) {
-        if (!res.ok()) {
-            log::warn("Discord webhook failed ({}): {}", res.code(), res.string().unwrapOr(""));
+        if (res.ok()) {
+            notify("Death clip sent to Discord!", NotificationIcon::Success);
+        } else {
+            auto body = res.string().unwrapOr("");
+            if (body.size() > 120) body = body.substr(0, 120);
+            notify(fmt::format("Discord error {}: {}", res.code(), body), NotificationIcon::Error);
         }
     });
 }
@@ -150,7 +167,7 @@ static void encodeAndSend(DeathInfo info, std::vector<Frame> frames, int w, int 
         queueInMainThread([info = std::move(info), result = std::move(result)]() mutable {
             g_encoding--;
             if (result.size() <= MAX_UPLOAD) sendToDiscord(std::move(info), std::move(result));
-            else log::warn("Clip too large to upload ({} bytes)", result.size());
+            else notify("Clip too large to upload", NotificationIcon::Error);
         });
     }).detach();
 }
@@ -161,7 +178,8 @@ static void finishPendingDeath() {
     std::vector<Frame> clip;
     for (auto const& f : g_frames)
         if (f.t >= cutoff) clip.push_back(f);
-    if (clip.size() < 2 || g_fw == 0) return;
+    if (clip.size() < 2 || g_fw == 0) { notify(fmt::format("No frames recorded ({})", clip.size()), NotificationIcon::Error); return; }
+    notify(fmt::format("Death detected, encoding {} frames...", clip.size()));
     if (g_encoding.load() >= 2) { log::info("Skipping clip, encoder busy"); return; }
     encodeAndSend(g_pendingInfo, std::move(clip), g_fw, g_fh);
 }
@@ -176,7 +194,7 @@ static void captureFrame() {
         g_pending = false;
         return;
     }
-    if (Mod::get()->getSettingValue<std::string>("webhook-url").empty()) return;
+    if (webhookUrl().empty()) return;
 
     double t = nowSec();
     if (g_pending && t >= g_pendingAt) finishPendingDeath();
@@ -245,7 +263,7 @@ class $modify(DCPlayLayer, PlayLayer) {
 
         auto mod = Mod::get();
         if (!mod->getSettingValue<bool>("enabled")) return;
-        if (mod->getSettingValue<std::string>("webhook-url").empty()) return;
+        if (webhookUrl().empty()) return;
         if (m_isPracticeMode && !mod->getSettingValue<bool>("include-practice")) return;
 
         DeathInfo info;
