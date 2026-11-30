@@ -3,6 +3,7 @@
 #include <Geode/modify/CCEGLView.hpp>
 #include <Geode/utils/web.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -97,7 +98,6 @@ static std::string webhookUrl() {
 static void sendToDiscord(DeathInfo info, std::vector<uint8_t> gif) {
     auto url = webhookUrl();
     if (url.empty()) return;
-    notify(fmt::format("Uploading clip ({} KB)...", gif.size() / 1024));
 
     int best = std::max(info.oldBest, info.percent);
     std::string title = info.newBest
@@ -110,11 +110,15 @@ static void sendToDiscord(DeathInfo info, std::vector<uint8_t> gif) {
         info.attempts,
         info.practice ? "\\n*Practice mode*" : ""
     );
+    auto user = Mod::get()->getSettingValue<std::string>("discord-user");
+    bool isId = !user.empty() && std::all_of(user.begin(), user.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+    std::string who = isId ? fmt::format("<@{}>", user) : (user.empty() ? "" : "@" + jsonEscape(user));
+    std::string content = who.empty() ? "" : fmt::format("{} died at {}%{}", who, info.percent, info.newBest ? " - new best!" : "");
     int color = info.newBest ? 0x2ECC71 : 0xE74C3C;
 
     std::string payload = fmt::format(
-        R"({{"username":"GD Death Clips","embeds":[{{"title":"{}","description":"{}","color":{},"image":{{"url":"attachment://death.gif"}}}}],"attachments":[{{"id":0,"filename":"death.gif"}}]}})",
-        jsonEscape(title), desc, color
+        R"({{"username":"GD Death Clips","content":"{}","allowed_mentions":{{"parse":["users"]}},"embeds":[{{"title":"{}","description":"{}","color":{},"image":{{"url":"attachment://death.gif"}}}}],"attachments":[{{"id":0,"filename":"death.gif"}}]}})",
+        content, jsonEscape(title), desc, color
     );
 
     web::MultipartForm form;
@@ -179,7 +183,6 @@ static void finishPendingDeath() {
     for (auto const& f : g_frames)
         if (f.t >= cutoff) clip.push_back(f);
     if (clip.size() < 2 || g_fw == 0) { notify(fmt::format("No frames recorded ({})", clip.size()), NotificationIcon::Error); return; }
-    notify(fmt::format("Death detected, encoding {} frames...", clip.size()));
     if (g_encoding.load() >= 2) { log::info("Skipping clip, encoder busy"); return; }
     encodeAndSend(g_pendingInfo, std::move(clip), g_fw, g_fh);
 }

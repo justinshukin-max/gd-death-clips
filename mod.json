@@ -5,7 +5,7 @@
 	},
 	"id": "deathclips.discord-death-clips",
 	"name": "Discord Death Clips",
-	"version": "v1.0.1",
+	"version": "v1.1.0",
 	"developer": "DeathClips",
 	"description": "Records your last few seconds of gameplay and posts a clip to Discord whenever you die.",
 	"settings": {
@@ -14,6 +14,12 @@
 			"name": "Discord Webhook URL",
 			"description": "Paste your Discord webhook URL here (Server Settings > Integrations > Webhooks > Copy Webhook URL).",
 			"default": ""
+		},
+		"discord-user": {
+			"type": "string",
+			"name": "Your Discord User",
+			"description": "Shown on every death message. Enter your numeric Discord user ID instead of a name to get pinged (Discord: Settings > Advanced > Developer Mode, then right-click yourself > Copy User ID).",
+			"default": "Jim"
 		},
 		"enabled": {
 			"type": "bool",
