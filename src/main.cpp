@@ -28,53 +28,15 @@ struct Input {
 
 enum class Mode { None, Solve, Analyze, Playback };
 
-struct SearchFrame {
-    int death;
-    std::vector<int> cands;
-    size_t idx = 0;
-};
-
-struct SimJob {
-    bool active = false;
-    std::vector<Input> inputs;
-    int stopAt = INT_MAX;
-    size_t next = 0;
-    bool held = false;
-    bool dead = false;
-    bool won = false;
-    int deathTick = 0;
-    int bestPercent = 0;
-};
-
 static Mode g_mode = Mode::None;
-static bool g_pendingStart = false;   // set by the level-page buttons
+static bool g_pendingStart = false;
 static Mode g_pendingMode = Mode::None;
 static std::vector<Input> g_importedMacro;
 static std::string g_importedName;
-
-static SimJob g_job;
 static bool g_internalClick = false;
-
-// solver state
-static std::vector<Input> g_T;
-static std::vector<SearchFrame> g_stack;
-static int g_candTick = -1;
-static int g_sims = 0;
-static int g_bestTick = 0;
-static int g_bestPercent = 0;
-
-// analyzer state
-static size_t g_aIdx = 0;
-static int g_aDir = -1;
-static int g_aDist = 1;
-
-// playback state
-static size_t g_pbNext = 0;
-static int g_pbLastShown = -1;
-
-static float g_savedMusic = -1.f, g_savedSfx = -1.f;
 static CCLabelBMFont* g_status = nullptr;
 static CCLabelBMFont* g_precLabel = nullptr;
+static float g_savedMusic = -1.f, g_savedSfx = -1.f;
 
 template <class T> static T setting(char const* k) { return Mod::get()->getSettingValue<T>(k); }
 
@@ -175,21 +137,134 @@ static void mute(bool on) {
 }
 
 // ---------------------------------------------------------------------------
-// Simulation control
+// Simulation core: safe points (checkpoints), mode-aware search, verification
 // ---------------------------------------------------------------------------
-static void startSim(PlayLayer* pl, std::vector<Input> inputs, int stopAt) {
-    if (g_job.held) { g_internalClick = true; pl->handleButton(false, 1, true); g_internalClick = false; }
+enum CtxFlags : uint8_t {
+    CTX_GROUND = 1, CTX_RING = 2, CTX_HOLDMODE = 4, CTX_ROBOT = 8, CTX_VALID = 16,
+};
+
+struct SafePoint {
+    int tick;
+    CheckpointObject* cp;
+};
+
+struct SimJob {
+    bool active = false;
+    std::vector<Input> inputs;
+    int stopAt = INT_MAX;
+    size_t next = 0;
+    bool held = false;
+    bool dead = false;
+    bool won = false;
+    int deathTick = 0;
+    bool makeSafePoints = true;
+    bool fromStartNormal = false; // verification run: no checkpoints, normal mode
+};
+
+struct Candidate { std::vector<Input> add; };
+
+struct SearchFrame {
+    int death;
+    std::vector<Candidate> cands;
+    size_t idx = 0;
+    size_t committedBefore = 0; // g_T size before this frame's candidate is added
+};
+
+static SimJob g_job;
+static std::vector<SafePoint> g_safe;
+static bool g_useSafe = true;
+static std::vector<uint8_t> g_ctx; // per-tick player context from the latest run
+
+static std::vector<Input> g_T;
+static std::vector<SearchFrame> g_stack;
+static bool g_testingCandidate = false;
+static bool g_verifying = false;
+static int g_sims = 0, g_bestTick = 0, g_bestPercent = 0;
+
+static std::vector<Input> g_aBase;
+static size_t g_aIdx = 0;
+static int g_aDir = -1, g_aDist = 1;
+static bool g_aBasePass = false;
+
+static size_t g_pbNext = 0;
+
+static void clearSafeFrom(int tick) {
+    while (!g_safe.empty() && g_safe.back().tick >= tick) {
+        g_safe.back().cp->release();
+        g_safe.pop_back();
+    }
+}
+static void clearAllSafe() { clearSafeFrom(INT_MIN); }
+
+static void recordCtx(PlayLayer* pl, int tick) {
+    if (tick < 0) return;
+    if ((size_t)tick >= g_ctx.size()) g_ctx.resize(tick + 1024, 0);
+    auto p = pl->m_player1;
+    uint8_t f = CTX_VALID;
+    if (p->m_isOnGround) f |= CTX_GROUND;
+    if (p->m_touchingRings && p->m_touchingRings->count() > 0) f |= CTX_RING;
+    if (p->m_isShip || p->m_isDart) f |= CTX_HOLDMODE;
+    if (p->m_isRobot) f |= CTX_ROBOT;
+    g_ctx[tick] = f;
+}
+
+static int heldAfter(std::vector<Input> const& in, int tick) {
+    bool h = false;
+    for (auto& i : in) { if (i.tick > tick) break; h = i.down; }
+    return h;
+}
+
+static void startSim(PlayLayer* pl, std::vector<Input> inputs, int stopAt, int changeTick, bool makeSafe) {
+    if (g_job.held) { g_internalClick = true; pl->GJBaseGameLayer::handleButton(false, 1, true); g_internalClick = false; }
     g_job = SimJob{};
     g_job.active = true;
     g_job.inputs = std::move(inputs);
     g_job.stopAt = stopAt;
-    pl->resetLevel();
+    g_job.makeSafePoints = makeSafe && g_useSafe;
     g_sims++;
+
+    // Pick the latest safe point strictly before the first changed input
+    SafePoint* sp = nullptr;
+    if (g_useSafe && !g_verifying)
+        for (auto& s : g_safe) if (s.tick < changeTick) sp = &s;
+
+    pl->m_checkpointArray->removeAllObjects();
+    if (sp) {
+        pl->m_isPracticeMode = true;
+        pl->m_checkpointArray->addObject(sp->cp);
+        pl->resetLevel();
+        int now = (int)pl->m_gameState.m_currentProgress;
+        if (now != sp->tick) {
+            // checkpoint restore isn't tick-exact on this level: fall back to full replays
+            g_useSafe = false;
+            clearAllSafe();
+            pl->m_checkpointArray->removeAllObjects();
+            pl->m_isPracticeMode = false;
+            pl->resetLevel();
+            g_job.next = 0;
+            return;
+        }
+        g_job.next = 0;
+        while (g_job.next < g_job.inputs.size() && g_job.inputs[g_job.next].tick <= now) g_job.next++;
+        if (heldAfter(g_job.inputs, now)) {
+            g_internalClick = true; pl->GJBaseGameLayer::handleButton(true, 1, true); g_internalClick = false;
+            g_job.held = true;
+        }
+        if (makeSafe) clearSafeFrom(changeTick);
+    } else {
+        pl->m_isPracticeMode = false;
+        if (makeSafe) clearAllSafe();
+        pl->resetLevel();
+        g_job.next = 0;
+    }
 }
 
 static void finishMode(PlayLayer* pl, std::string const& msg) {
     g_mode = Mode::None;
     g_job.active = false;
+    pl->m_checkpointArray->removeAllObjects();
+    pl->m_isPracticeMode = false;
+    clearAllSafe();
     mute(false);
     setStatus(msg);
 }
@@ -198,34 +273,87 @@ static void beginPlayback(PlayLayer* pl);
 static void beginAnalyze(PlayLayer* pl, std::vector<Input> macro);
 static void saveSolved(PlayLayer* pl);
 
+// ----- candidate generation (mode/orb aware) -----
+static std::vector<Candidate> buildCandidates(int death) {
+    int lo = g_T.empty() ? 1 : g_T.back().tick + 1;
+    int back = (int)setting<int64_t>("search-back");
+    int from = std::max(lo, death - back);
+    bool held = !g_T.empty() && g_T.back().down;
+
+    std::vector<std::pair<int, Candidate>> scored;
+    auto ctxAt = [&](int t) -> uint8_t { return (t >= 0 && (size_t)t < g_ctx.size()) ? g_ctx[t] : 0; };
+
+    for (int t = death - 1; t >= from; --t) {
+        uint8_t c = ctxAt(t);
+        int dist = death - t;
+        if (held) {
+            // currently holding: the only move is to let go
+            int pri = (c & CTX_HOLDMODE) ? 0 : 1;
+            scored.push_back({pri * 100000 + dist, Candidate{{{t, false}}}});
+            continue;
+        }
+        if (c & CTX_HOLDMODE) {
+            // ship / wave: start holding here (release is found by the next death)
+            scored.push_back({0 * 100000 + dist, Candidate{{{t, true}}}});
+            continue;
+        }
+        bool useful = (c & CTX_RING) || (c & CTX_GROUND);
+        int pri = (c & CTX_RING) ? 0 : (c & CTX_GROUND) ? 1 : 3;
+        if (c & CTX_ROBOT && c & CTX_GROUND) {
+            for (int len : {1, 4, 8, 14, 22}) {
+                if (t + len >= death + 30) continue;
+                scored.push_back({1 * 100000 + dist * 4 + len, Candidate{{{t, true}, {t + len, false}}}});
+            }
+            continue;
+        }
+        // tap (press + release next tick), plus a plain hold as fallback
+        scored.push_back({pri * 100000 + dist, Candidate{{{t, true}, {t + 1, false}}}});
+        if (!useful) scored.push_back({4 * 100000 + dist, Candidate{{{t, true}}}});
+        else scored.push_back({2 * 100000 + dist, Candidate{{{t, true}}}});
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    std::vector<Candidate> out;
+    for (auto& sc : scored) out.push_back(std::move(sc.second));
+    return out;
+}
+
 // ----- solver -----
+static void runBase(PlayLayer* pl, int changeTick) {
+    g_testingCandidate = false;
+    startSim(pl, g_T, INT_MAX, changeTick, true);
+}
+
 static void tryNextCandidate(PlayLayer* pl) {
     while (!g_stack.empty()) {
         auto& f = g_stack.back();
+        g_T.resize(f.committedBefore);
         if (f.idx < f.cands.size()) {
-            g_candTick = f.cands[f.idx];
-            std::vector<int> ticks;
-            for (auto& i : g_T) ticks.push_back(i.tick);
-            ticks.push_back(g_candTick);
-            startSim(pl, fromTicks(ticks), INT_MAX);
+            auto test = g_T;
+            for (auto& i : f.cands[f.idx].add) test.push_back(i);
+            g_testingCandidate = true;
+            startSim(pl, test, INT_MAX, f.cands[f.idx].add.front().tick, true);
             return;
         }
-        // all candidates for this death failed -> backtrack
         g_stack.pop_back();
-        if (g_stack.empty() || g_T.empty()) break;
-        g_T.pop_back();
+        if (g_stack.empty()) break;
         g_stack.back().idx++;
     }
     finishMode(pl, fmt::format("AutoMacro: no solution found (best {}%, {} sims)", g_bestPercent, g_sims));
 }
 
 static void pushDeathFrame(PlayLayer* pl, int death) {
-    int lo = g_T.empty() ? 1 : g_T.back().tick + 1;
-    int back = (int)setting<int64_t>("search-back");
-    SearchFrame f{death};
-    for (int t = death - 1; t >= std::max(lo, death - back); --t) f.cands.push_back(t);
+    SearchFrame f;
+    f.death = death;
+    f.committedBefore = g_T.size();
+    f.cands = buildCandidates(death);
     g_stack.push_back(std::move(f));
     tryNextCandidate(pl);
+}
+
+static void startVerify(PlayLayer* pl) {
+    g_verifying = true;
+    g_testingCandidate = false;
+    startSim(pl, g_T, INT_MAX, 0, false);
 }
 
 static void onSolveSimDone(PlayLayer* pl) {
@@ -233,69 +361,86 @@ static void onSolveSimDone(PlayLayer* pl) {
         finishMode(pl, fmt::format("AutoMacro: hit sim limit (best {}%)", g_bestPercent));
         return;
     }
-    bool isCandidate = g_candTick >= 0;
-    int look = (int)setting<int64_t>("lookahead");
-    if (isCandidate) {
-        int prevDeath = g_stack.back().death;
-        bool ok = g_job.won || g_job.deathTick > prevDeath + look;
-        if (!ok) { g_stack.back().idx++; tryNextCandidate(pl); return; }
-        g_T.push_back({g_candTick, g_T.size() % 2 == 0});
-        g_candTick = -1;
+    if (g_verifying) {
+        g_verifying = false;
+        if (g_job.won) { saveSolved(pl); return; }
+        // Checkpoint drift: macro passes with safe points but not from the start.
+        // Switch to exact full replays and repair from the real death.
+        Notification::create("Verification failed, repairing with exact replays", NotificationIcon::Warning)->show();
+        g_useSafe = false;
+        clearAllSafe();
+        int d = g_job.deathTick;
+        int back = (int)setting<int64_t>("search-back");
+        while (!g_T.empty() && g_T.back().tick >= d - back) g_T.pop_back();
+        g_stack.clear();
+        runBase(pl, 0);
+        return;
     }
-    if (g_job.won) { saveSolved(pl); return; }
+    int look = (int)setting<int64_t>("lookahead");
+    if (g_testingCandidate) {
+        auto& f = g_stack.back();
+        bool ok = g_job.won || g_job.deathTick > f.death + look;
+        if (!ok) { f.idx++; tryNextCandidate(pl); return; }
+        for (auto& i : f.cands[f.idx].add) g_T.push_back(i);
+        g_testingCandidate = false;
+    }
+    if (g_job.won) { startVerify(pl); return; }
     pushDeathFrame(pl, g_job.deathTick);
 }
 
 // ----- precision analyzer -----
-static std::vector<Input> g_aBase;
-
 static bool analyzeStep(PlayLayer* pl) {
-    // Returns true if a sim was started.
     int maxW = (int)setting<int64_t>("max-window");
     while (g_aIdx < g_aBase.size()) {
         auto& in = g_aBase[g_aIdx];
         int prev = g_aIdx > 0 ? g_aBase[g_aIdx - 1].tick : 0;
         int next = g_aIdx + 1 < g_aBase.size() ? g_aBase[g_aIdx + 1].tick : INT_MAX;
         int t = in.tick + g_aDir * g_aDist;
-        bool inRange = g_aDist <= maxW && t > prev && t < next;
-        if (inRange) {
+        if (g_aDist <= maxW && t > prev && t < next) {
             auto test = g_aBase;
             test[g_aIdx].tick = t;
             int stop = (next == INT_MAX ? in.tick : next) + (int)setting<int64_t>("lookahead");
-            startSim(pl, test, stop);
+            startSim(pl, test, stop, std::min(t, in.tick), false);
             return true;
         }
-        // record and move on
         if (g_aDir < 0) { in.early = g_aDist - 1; g_aDir = 1; g_aDist = 1; }
         else { in.late = g_aDist - 1; g_aDir = -1; g_aDist = 1; g_aIdx++; }
     }
     return false;
 }
 
+static void finishAnalyze(PlayLayer* pl) {
+    g_importedMacro = g_aBase;
+    auto dir = Mod::get()->getSaveDir() / "macros";
+    (void)file::createDirectoryAll(dir);
+    auto name = fmt::format("{}_{}_precision.gdr.json", g_importedName, pl->m_level->m_levelID.value());
+    (void)file::writeString(dir / name, macroToJson(g_aBase, pl->m_level));
+    beginPlayback(pl);
+}
+
 static void onAnalyzeSimDone(PlayLayer* pl) {
-    bool ok = !g_job.dead;
-    if (ok) g_aDist++;
+    if (g_aBasePass) {
+        // base run done: safe points along the macro now exist for fast testing
+        g_aBasePass = false;
+        if (!analyzeStep(pl)) finishAnalyze(pl);
+        return;
+    }
+    if (!g_job.dead) g_aDist++;
     else {
         auto& in = g_aBase[g_aIdx];
         if (g_aDir < 0) { in.early = g_aDist - 1; g_aDir = 1; g_aDist = 1; }
         else { in.late = g_aDist - 1; g_aDir = -1; g_aDist = 1; g_aIdx++; }
     }
-    if (!analyzeStep(pl)) {
-        g_importedMacro = g_aBase;
-        // save the analyzed version too
-        auto dir = Mod::get()->getSaveDir() / "macros";
-        (void)file::createDirectoryAll(dir);
-        auto name = fmt::format("{}_{}_precision.gdr.json", g_importedName, pl->m_level->m_levelID.value());
-        (void)file::writeString(dir / name, macroToJson(g_aBase, pl->m_level));
-        beginPlayback(pl);
-    }
+    if (!analyzeStep(pl)) finishAnalyze(pl);
 }
 
 static void beginAnalyze(PlayLayer* pl, std::vector<Input> macro) {
     g_mode = Mode::Analyze;
     g_aBase = std::move(macro);
     g_aIdx = 0; g_aDir = -1; g_aDist = 1;
-    if (!analyzeStep(pl)) { g_importedMacro = g_aBase; beginPlayback(pl); }
+    g_aBasePass = true;
+    clearAllSafe();
+    startSim(pl, g_aBase, INT_MAX, 0, true);
 }
 
 static void saveSolved(PlayLayer* pl) {
@@ -307,8 +452,7 @@ static void saveSolved(PlayLayer* pl) {
     g_importedName = safe;
     auto path = dir / fmt::format("{}_{}.gdr.json", safe, pl->m_level->m_levelID.value());
     (void)file::writeString(path, macroToJson(g_T, pl->m_level));
-    Notification::create(fmt::format("Solved in {} sims! Macro saved.", g_sims), NotificationIcon::Success, 4.f)->show();
-    log::info("AutoMacro macro saved");
+    Notification::create(fmt::format("Solved & verified 100% in {} sims! Macro saved.", g_sims), NotificationIcon::Success, 4.f)->show();
     if (setting<bool>("analyze")) beginAnalyze(pl, g_T);
     else { g_importedMacro = g_T; beginPlayback(pl); }
 }
@@ -316,12 +460,13 @@ static void saveSolved(PlayLayer* pl) {
 // ----- playback -----
 static void beginPlayback(PlayLayer* pl) {
     mute(false);
+    clearAllSafe();
+    pl->m_checkpointArray->removeAllObjects();
+    pl->m_isPracticeMode = false;
     g_mode = Mode::Playback;
     g_job = SimJob{};
     g_job.inputs = g_importedMacro;
-    g_job.active = false;
     g_pbNext = 0;
-    g_pbLastShown = -1;
     pl->resetLevel();
     setStatus("");
 }
@@ -338,13 +483,12 @@ static void updatePrecision(PlayLayer* pl) {
     auto& in = g_job.inputs;
     int tick = (int)pl->m_gameState.m_currentProgress;
     while (g_pbNext < in.size() && in[g_pbNext].tick < tick) g_pbNext++;
-    std::string txt;
     int showIdx = -1;
-    // show the input that just happened for ~0.4s, otherwise the upcoming one
     if (g_pbNext > 0 && tick - in[g_pbNext - 1].tick < 96) showIdx = (int)g_pbNext - 1;
     else if (g_pbNext < in.size()) showIdx = (int)g_pbNext;
     if (showIdx < 0) { g_precLabel->setString(""); return; }
     auto& s = in[showIdx];
+    std::string txt;
     if (s.early < 0) {
         txt = fmt::format("Input {}/{}  {}  @{}  (no window data)", showIdx + 1, in.size(), s.down ? "PRESS" : "RELEASE", s.tick);
         g_precLabel->setColor({200, 200, 200});
@@ -363,7 +507,6 @@ static void updatePrecision(PlayLayer* pl) {
 // ---------------------------------------------------------------------------
 class $modify(AMBaseLayer, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
-        // Block the player's own clicks while the bot is in control
         if (g_mode != Mode::None && !g_internalClick && PlayLayer::get() == static_cast<GJBaseGameLayer*>(this)) return;
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
@@ -374,12 +517,10 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
             auto& in = g_job.inputs;
             while (g_job.next < in.size() && in[g_job.next].tick <= tick) {
                 auto& i = in[g_job.next++];
-                if (i.tick == tick || true) {
-                    g_internalClick = true;
-                    GJBaseGameLayer::handleButton(i.down, 1, true);
-                    g_internalClick = false;
-                    g_job.held = i.down;
-                }
+                g_internalClick = true;
+                GJBaseGameLayer::handleButton(i.down, 1, true);
+                g_internalClick = false;
+                g_job.held = i.down;
             }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
@@ -387,20 +528,26 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
 
     void update(float dt) {
         auto pl = PlayLayer::get();
-        if (!pl || pl != static_cast<GJBaseGameLayer*>(this) || (g_mode != Mode::Solve && g_mode != Mode::Analyze)) {
+        bool isPL = pl && pl == static_cast<GJBaseGameLayer*>(this);
+        if (!isPL || (g_mode != Mode::Solve && g_mode != Mode::Analyze)) {
             GJBaseGameLayer::update(dt);
-            if (pl && pl == static_cast<GJBaseGameLayer*>(this) && g_mode == Mode::Playback) updatePrecision(pl);
+            if (isPL && g_mode == Mode::Playback) updatePrecision(pl);
             return;
         }
-        // Fast simulation: run as many fixed 240 TPS steps as fit in the frame budget
         auto start = std::chrono::steady_clock::now();
         auto budget = std::chrono::milliseconds(setting<int64_t>("frame-budget"));
+        int interval = (int)setting<int64_t>("safe-interval");
         while (std::chrono::steady_clock::now() - start < budget && (g_mode == Mode::Solve || g_mode == Mode::Analyze)) {
             if (!g_job.active) break;
             GJBaseGameLayer::update(1.f / 240.f);
             int tick = (int)m_gameState.m_currentProgress;
+            if (g_mode == Mode::Solve) recordCtx(pl, tick);
             if (m_levelEndAnimationStarted) g_job.won = true;
             bool done = g_job.dead || g_job.won || tick >= g_job.stopAt;
+            if (!done && g_job.makeSafePoints && !g_job.held && tick % interval == 0 &&
+                (g_safe.empty() || g_safe.back().tick < tick) && g_safe.size() < 6000) {
+                if (auto cp = pl->createCheckpoint()) { cp->retain(); g_safe.push_back({tick, cp}); }
+            }
             if (!done) continue;
             g_job.active = false;
             int pct = pl->getCurrentPercentInt();
@@ -410,9 +557,12 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
             else onAnalyzeSimDone(pl);
         }
         if (g_mode == Mode::Solve)
-            setStatus(fmt::format("AutoMacro solving...  sims {}  best {}%  inputs {}  depth {}", g_sims, g_bestPercent, g_T.size(), g_stack.size()));
+            setStatus(fmt::format("AutoMacro {}  sims {}  best {}%  inputs {}  safe points {}{}",
+                g_verifying ? "verifying 100%..." : "solving...", g_sims, g_bestPercent, g_T.size(), g_safe.size(),
+                g_useSafe ? "" : " (exact mode)"));
         else if (g_mode == Mode::Analyze)
-            setStatus(fmt::format("Precision Counter: measuring input {}/{}  (sims {})", std::min(g_aIdx + 1, g_aBase.size()), g_aBase.size(), g_sims));
+            setStatus(fmt::format("Precision Counter: measuring input {}/{}  (sims {})",
+                std::min(g_aIdx + 1, g_aBase.size()), g_aBase.size(), g_sims));
     }
 };
 
@@ -428,15 +578,18 @@ class $modify(AMPlayLayer, PlayLayer) {
         }
         if (m_isPracticeMode) togglePracticeMode(false);
         g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
+        g_useSafe = setting<bool>("safe-points");
+        g_ctx.clear();
+        clearAllSafe();
+        if (setting<bool>("mute")) mute(true);
         if (g_pendingMode == Mode::Solve) {
             g_mode = Mode::Solve;
-            g_T.clear(); g_stack.clear(); g_candTick = -1;
-            if (setting<bool>("mute")) mute(true);
-            startSim(this, {}, INT_MAX);
+            g_T.clear(); g_stack.clear(); g_verifying = false; g_testingCandidate = false;
+            runBase(this, 0);
         } else {
             bool hasWindows = !g_importedMacro.empty() && g_importedMacro.front().early >= 0;
             if (hasWindows) beginPlayback(this);
-            else { if (setting<bool>("mute")) mute(true); beginAnalyze(this, g_importedMacro); }
+            else beginAnalyze(this, g_importedMacro);
         }
     }
 
@@ -446,7 +599,7 @@ class $modify(AMPlayLayer, PlayLayer) {
                 g_job.dead = true;
                 g_job.deathTick = (int)m_gameState.m_currentProgress;
             }
-            return; // never actually die (no death effect, no progress saved)
+            return;
         }
         PlayLayer::destroyPlayer(player, obj);
     }
@@ -458,14 +611,15 @@ class $modify(AMPlayLayer, PlayLayer) {
 
     void resetLevel() {
         PlayLayer::resetLevel();
-        g_job.next = 0;
         g_job.held = false;
-        g_pbNext = 0;
+        if (g_mode == Mode::Playback) { g_job.next = 0; g_pbNext = 0; }
     }
 
     void onQuit() {
         g_mode = Mode::None;
         g_job = SimJob{};
+        if (m_checkpointArray) m_checkpointArray->removeAllObjects();
+        clearAllSafe();
         mute(false);
         g_status = nullptr; g_precLabel = nullptr;
         PlayLayer::onQuit();

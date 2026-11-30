@@ -1,18 +1,74 @@
 {
 	"geode": "6.1.0",
-	"gd": { "win": "2.2091" },
+	"gd": {
+		"win": "2.2091"
+	},
 	"id": "jim.automacro",
 	"name": "AutoMacro + Precision Counter",
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"developer": "Jim",
 	"description": "Solves a level by simulating it with the game's own physics, exports a macro, and shows the frame window of every input while it plays.",
 	"settings": {
-		"max-sims": { "type": "int", "name": "Max Simulations", "description": "Give up after this many simulated attempts.", "default": 40000, "min": 100, "max": 1000000 },
-		"search-back": { "type": "int", "name": "Search Window (ticks)", "description": "How far before a death (in 240 TPS ticks) to try inputs.", "default": 90, "min": 5, "max": 480 },
-		"lookahead": { "type": "int", "name": "Survival Lookahead (ticks)", "description": "An input only counts if the player survives this many ticks past the old death.", "default": 60, "min": 5, "max": 480 },
-		"analyze": { "type": "bool", "name": "Calculate Precision After Solving", "default": true },
-		"max-window": { "type": "int", "name": "Max Window Checked (ticks)", "default": 20, "min": 1, "max": 120 },
-		"frame-budget": { "type": "int", "name": "Simulation Time Per Frame (ms)", "default": 12, "min": 2, "max": 50 },
-		"mute": { "type": "bool", "name": "Mute While Solving", "default": true }
+		"max-sims": {
+			"type": "int",
+			"name": "Max Simulations",
+			"description": "Give up after this many simulated attempts.",
+			"default": 40000,
+			"min": 100,
+			"max": 1000000
+		},
+		"search-back": {
+			"type": "int",
+			"name": "Search Window (ticks)",
+			"description": "How far before a death (in 240 TPS ticks) to try inputs.",
+			"default": 90,
+			"min": 5,
+			"max": 480
+		},
+		"lookahead": {
+			"type": "int",
+			"name": "Survival Lookahead (ticks)",
+			"description": "An input only counts if the player survives this many ticks past the old death.",
+			"default": 60,
+			"min": 5,
+			"max": 480
+		},
+		"analyze": {
+			"type": "bool",
+			"name": "Calculate Precision After Solving",
+			"default": true
+		},
+		"max-window": {
+			"type": "int",
+			"name": "Max Window Checked (ticks)",
+			"default": 20,
+			"min": 1,
+			"max": 120
+		},
+		"frame-budget": {
+			"type": "int",
+			"name": "Simulation Time Per Frame (ms)",
+			"default": 14,
+			"min": 2,
+			"max": 50
+		},
+		"mute": {
+			"type": "bool",
+			"name": "Mute While Solving",
+			"default": true
+		},
+		"safe-points": {
+			"type": "bool",
+			"name": "Use Safe Points",
+			"description": "Retry from the nearest checkpoint before a death instead of restarting the level (much faster). The final macro is always verified from the start.",
+			"default": true
+		},
+		"safe-interval": {
+			"type": "int",
+			"name": "Safe Point Interval (ticks)",
+			"default": 120,
+			"min": 10,
+			"max": 2400
+		}
 	}
 }
