@@ -5,7 +5,7 @@
 	},
 	"id": "jim.automacro",
 	"name": "AutoMacro + Precision Counter",
-	"version": "v1.1.1",
+	"version": "v1.1.2",
 	"developer": "Jim",
 	"description": "Solves a level by simulating it with the game's own physics, exports a macro, and shows the frame window of every input while it plays.",
 	"settings": {
@@ -69,6 +69,14 @@
 			"default": 120,
 			"min": 10,
 			"max": 2400
+		},
+		"ticks-per-batch": {
+			"type": "int",
+			"name": "Ticks Per Batch",
+			"description": "Physics ticks simulated per game update while solving. Lower = more compatible, higher = faster.",
+			"default": 8,
+			"min": 1,
+			"max": 60
 		}
 	}
 }

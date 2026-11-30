@@ -173,6 +173,7 @@ struct SearchFrame {
 static SimJob g_job;
 static std::vector<SafePoint> g_safe;
 static bool g_useSafe = true;
+static int g_wantSafeAt = -1;
 static std::vector<uint8_t> g_ctx; // per-tick player context from the latest run
 
 static std::vector<Input> g_T;
@@ -524,6 +525,16 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
             }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if ((g_mode == Mode::Solve || g_mode == Mode::Analyze) && g_job.active && !isHalfTick &&
+            PlayLayer::get() == static_cast<GJBaseGameLayer*>(this)) {
+            auto pl = PlayLayer::get();
+            int tick = (int)m_gameState.m_currentProgress;
+            if (g_mode == Mode::Solve) recordCtx(pl, tick);
+            int interval = (int)setting<int64_t>("safe-interval");
+            if (!g_job.dead && g_job.makeSafePoints && !g_job.held && tick % interval == 0 &&
+                (g_safe.empty() || g_safe.back().tick < tick) && g_safe.size() < 6000)
+                g_wantSafeAt = tick;
+        }
     }
 
     void update(float dt) {
@@ -536,29 +547,34 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
         }
         auto start = std::chrono::steady_clock::now();
         auto budget = std::chrono::milliseconds(setting<int64_t>("frame-budget"));
-        int interval = (int)setting<int64_t>("safe-interval");
+        int batch = (int)setting<int64_t>("ticks-per-batch");
         while (std::chrono::steady_clock::now() - start < budget && (g_mode == Mode::Solve || g_mode == Mode::Analyze)) {
             if (!g_job.active) break;
-            GJBaseGameLayer::update(1.f / 240.f);
+            int before = (int)m_gameState.m_currentProgress;
+            int steps = batch;
+            if (g_job.stopAt != INT_MAX) steps = std::max(1, std::min(steps, g_job.stopAt - before));
+            int interval = (int)setting<int64_t>("safe-interval");
+            if (g_job.makeSafePoints) steps = std::max(1, std::min(steps, interval - (before % interval)));
+            // one GD update covering several physics ticks -> visibility runs once per batch
+            GJBaseGameLayer::update(steps / 240.f);
             int tick = (int)m_gameState.m_currentProgress;
-            if (g_mode == Mode::Solve) recordCtx(pl, tick);
-            if (m_levelEndAnimationStarted) g_job.won = true;
-            bool done = g_job.dead || g_job.won || tick >= g_job.stopAt;
-            if (!done && g_job.makeSafePoints && !g_job.held && tick % interval == 0 &&
-                (g_safe.empty() || g_safe.back().tick < tick) && g_safe.size() < 6000) {
+            if (g_wantSafeAt >= 0 && !g_job.dead && !g_job.won && !m_levelEndAnimationStarted) {
                 if (auto cp = pl->createCheckpoint()) {
-                    // Use GD's own path so the checkpoint gets its physical object
                     pl->storeCheckpoint(cp);
                     if (cp->m_physicalCheckpointObject) {
                         cp->retain();
-                        if (auto obj = cp->m_physicalCheckpointObject) obj->setVisible(false);
+                        cp->m_physicalCheckpointObject->setVisible(false);
                         g_safe.push_back({tick, cp});
                     }
                     pl->m_checkpointArray->removeAllObjects();
                 }
             }
+            g_wantSafeAt = -1;
+            if (m_levelEndAnimationStarted) g_job.won = true;
+            bool done = g_job.dead || g_job.won || tick >= g_job.stopAt;
             if (!done) continue;
             g_job.active = false;
+            if (g_job.dead && g_job.deathTick >= g_job.stopAt) g_job.dead = false; // died after the test window
             int pct = pl->getCurrentPercentInt();
             int reached = g_job.dead ? g_job.deathTick : tick;
             if (g_mode == Mode::Solve && reached > g_bestTick) { g_bestTick = reached; g_bestPercent = pct; }
