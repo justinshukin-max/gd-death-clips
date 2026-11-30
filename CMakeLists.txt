@@ -5,6 +5,7 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 project(AutoMacro VERSION 1.0.0)
+add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
 
 add_library(${PROJECT_NAME} SHARED src/main.cpp)
 
