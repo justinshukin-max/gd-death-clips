@@ -110,7 +110,6 @@ static void sendToDiscord(DeathInfo info, std::vector<uint8_t> gif) {
 
     web::WebRequest req;
     req.bodyMultipart(form);
-    req.timeout(std::chrono::seconds(60));
 
     auto& holder = g_holders[g_holderIdx++ % g_holders.size()];
     holder.spawn(req.post(url), [](web::WebResponse res) {
