@@ -1,0 +1,49 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2081"
+	},
+	"id": "deathclips.discord-death-clips",
+	"name": "Discord Death Clips",
+	"version": "v1.0.0",
+	"developer": "DeathClips",
+	"description": "Records your last few seconds of gameplay and posts a clip to Discord whenever you die.",
+	"settings": {
+		"webhook-url": {
+			"type": "string",
+			"name": "Discord Webhook URL",
+			"description": "Paste your Discord webhook URL here (Server Settings > Integrations > Webhooks > Copy Webhook URL).",
+			"default": ""
+		},
+		"enabled": {
+			"type": "bool",
+			"name": "Enabled",
+			"default": true
+		},
+		"clip-seconds": {
+			"type": "float",
+			"name": "Clip Length (seconds)",
+			"default": 5.5,
+			"min": 2.0,
+			"max": 8.0
+		},
+		"min-percent": {
+			"type": "int",
+			"name": "Minimum Percent",
+			"description": "Only send deaths at or above this percent (avoids spam from 1% deaths).",
+			"default": 0,
+			"min": 0,
+			"max": 100
+		},
+		"only-new-best": {
+			"type": "bool",
+			"name": "Only Send New Bests",
+			"default": false
+		},
+		"include-practice": {
+			"type": "bool",
+			"name": "Include Practice Mode",
+			"default": false
+		}
+	}
+}
