@@ -226,7 +226,7 @@ static void startSim(PlayLayer* pl, std::vector<Input> inputs, int stopAt, int c
     // Pick the latest safe point strictly before the first changed input
     SafePoint* sp = nullptr;
     if (g_useSafe && !g_verifying)
-        for (auto& s : g_safe) if (s.tick < changeTick) sp = &s;
+        for (auto& s : g_safe) if (s.tick < changeTick && s.cp->m_physicalCheckpointObject) sp = &s;
 
     pl->m_checkpointArray->removeAllObjects();
     if (sp) {
@@ -546,7 +546,16 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
             bool done = g_job.dead || g_job.won || tick >= g_job.stopAt;
             if (!done && g_job.makeSafePoints && !g_job.held && tick % interval == 0 &&
                 (g_safe.empty() || g_safe.back().tick < tick) && g_safe.size() < 6000) {
-                if (auto cp = pl->createCheckpoint()) { cp->retain(); g_safe.push_back({tick, cp}); }
+                if (auto cp = pl->createCheckpoint()) {
+                    // Use GD's own path so the checkpoint gets its physical object
+                    pl->storeCheckpoint(cp);
+                    if (cp->m_physicalCheckpointObject) {
+                        cp->retain();
+                        if (auto obj = cp->m_physicalCheckpointObject) obj->setVisible(false);
+                        g_safe.push_back({tick, cp});
+                    }
+                    pl->m_checkpointArray->removeAllObjects();
+                }
             }
             if (!done) continue;
             g_job.active = false;
