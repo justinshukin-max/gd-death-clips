@@ -308,7 +308,7 @@ static void saveSolved(PlayLayer* pl) {
     auto path = dir / fmt::format("{}_{}.gdr.json", safe, pl->m_level->m_levelID.value());
     (void)file::writeString(path, macroToJson(g_T, pl->m_level));
     Notification::create(fmt::format("Solved in {} sims! Macro saved.", g_sims), NotificationIcon::Success, 4.f)->show();
-    log::info("AutoMacro saved {}", path.toString());
+    log::info("AutoMacro macro saved");
     if (setting<bool>("analyze")) beginAnalyze(pl, g_T);
     else { g_importedMacro = g_T; beginPlayback(pl); }
 }
