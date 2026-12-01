@@ -457,6 +457,15 @@ class $modify(ASPlayLayer, PlayLayer) {
         if (isSim()) { g_job.won = true; return; }
         PlayLayer::levelComplete();
     }
+    // The hidden layer is never drawn, so skip GD's visibility pass entirely.
+    // It only decides which sprites to show; collisions/orbs/portals/triggers are
+    // handled elsewhere. This pass was the crash site (preUpdateVisibility) and is
+    // also the most expensive part of an update.
+    void updateVisibility(float dt) {
+        if (isSim()) return;
+        PlayLayer::updateVisibility(dt);
+    }
+
     void startMusic() {
         if (isSim()) return; // silent
         PlayLayer::startMusic();
