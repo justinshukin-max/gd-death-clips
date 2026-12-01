@@ -431,6 +431,7 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
 };
 
 class $modify(ASPlayLayer, PlayLayer) {
+    struct Fields { bool finished = false; };
     bool isSim() { return g_creating || (g_pl && g_pl == this); }
 
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
@@ -452,8 +453,12 @@ class $modify(ASPlayLayer, PlayLayer) {
         PlayLayer::startMusic();
     }
     void createObjectsFromSetupFinished() {
+        if (isSim()) {
+            if (m_fields->finished) return;
+            m_fields->finished = true;
+            g_setupDone = true;
+        }
         PlayLayer::createObjectsFromSetupFinished();
-        if (isSim()) g_setupDone = true;
     }
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
@@ -642,7 +647,13 @@ protected:
     void update(float) override {
         double budget = setting<int64_t>("frame-budget") / 1000.0;
         if (g_phase == Phase::Loading) {
-            for (int i = 0; i < 50 && !g_setupDone && g_pl; ++i) g_pl->processCreateObjectsFromSetup();
+            for (int i = 0; i < 50 && !g_setupDone && g_pl; ++i) {
+                // Only ask GD to create more objects while some are actually left.
+                // Calling it after everything exists re-runs the "finished" step,
+                // which clears arrays that are already gone (the crash in the log).
+                if ((size_t)g_pl->m_objectsCreated >= g_pl->m_objectStrings.size()) { g_setupDone = true; break; }
+                g_pl->processCreateObjectsFromSetup();
+            }
             if (g_setupDone) beginSolving();
             else if (++g_loadFrames > 1200) { g_phase = Phase::Failed; g_message = "Level took too long to load."; }
         }
