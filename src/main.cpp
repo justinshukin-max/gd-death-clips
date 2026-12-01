@@ -115,8 +115,16 @@ static void mute(bool on) {
     }
 }
 
+// Retired checkpoints are NOT released while the hidden level is alive: their
+// physical objects are still registered in the level's sections, and freeing
+// them made GD's visibility pass touch freed memory (preUpdateVisibility crash).
+static std::vector<CheckpointObject*> g_retired;
 static void clearSafeFrom(int tick) {
-    while (!g_safe.empty() && g_safe.back().tick >= tick) { g_safe.back().cp->release(); g_safe.pop_back(); }
+    while (!g_safe.empty() && g_safe.back().tick >= tick) { g_retired.push_back(g_safe.back().cp); g_safe.pop_back(); }
+}
+static void releaseRetired() {
+    for (auto cp : g_retired) cp->release();
+    g_retired.clear();
 }
 static void clearAllSafe() { clearSafeFrom(INT_MIN); }
 
@@ -374,6 +382,7 @@ static void destroySim() {
         if (gm->m_gameLayer == g_pl) gm->m_gameLayer = nullptr;
         g_pl = nullptr;
     }
+    releaseRetired(); // safe now: the level that referenced them is gone
     mute(false);
     resumeOtherMods();
     g_phase = Phase::Idle;
@@ -424,7 +433,7 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
             recordCtx(tick);
             int interval = (int)setting<int64_t>("safe-interval");
             if (!g_job.dead && g_job.makeSafe && !g_job.held && tick % interval == 0 &&
-                (g_safe.empty() || g_safe.back().tick < tick) && g_safe.size() < 20000)
+                (g_safe.empty() || g_safe.back().tick < tick) && g_safe.size() + g_retired.size() < 20000)
                 g_wantSafeAt = tick;
         }
     }
