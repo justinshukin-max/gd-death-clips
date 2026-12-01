@@ -63,6 +63,8 @@ enum class Phase { Idle, Loading, Solving, Done, Failed };
 static Phase g_phase = Phase::Idle;
 static PlayLayer* g_pl = nullptr;      // the invisible simulation layer
 static bool g_setupDone = false;
+static bool g_creating = false;
+static std::vector<Hook*> g_pausedHooks;
 static int g_loadFrames = 0;
 static std::string g_message;
 
@@ -329,6 +331,36 @@ static void stepSolver(double budgetSec) {
     }
 }
 
+
+// Other mods' gameplay hooks would also run inside the hidden level (and some
+// of them assume the level is on screen). Pause them while solving.
+static bool isGameplayHook(std::string_view name) {
+    static constexpr std::string_view prefixes[] = {
+        "PlayLayer::", "GJBaseGameLayer::", "PlayerObject::", "GameObject::", "EffectGameObject::",
+        "EnhancedGameObject::", "RingObject::", "TeleportPortalObject::", "CheckpointObject::",
+        "GJEffectManager::", "UILayer::", "HardStreak::", "StartPosObject::", "CCCircleWave::",
+        "ShaderLayer::", "GJGameState::", "SmartGameObject::", "AnimatedGameObject::",
+    };
+    for (auto p : prefixes) if (name.starts_with(p)) return true;
+    return false;
+}
+
+static void pauseOtherMods() {
+    for (auto mod : Loader::get()->getAllMods()) {
+        if (mod == Mod::get() || mod->getID() == "geode.loader" || !mod->isLoaded()) continue;
+        for (auto hook : mod->getHooks()) {
+            if (hook->isEnabled() && isGameplayHook(hook->getDisplayName()) && hook->disable().isOk())
+                g_pausedHooks.push_back(hook);
+        }
+    }
+    log::info("AutoSolver paused {} gameplay hooks from other mods", g_pausedHooks.size());
+}
+
+static void resumeOtherMods() {
+    for (auto hook : g_pausedHooks) (void)hook->enable();
+    g_pausedHooks.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Off-screen level lifecycle
 // ---------------------------------------------------------------------------
@@ -343,6 +375,7 @@ static void destroySim() {
         g_pl = nullptr;
     }
     mute(false);
+    resumeOtherMods();
     g_phase = Phase::Idle;
 }
 
@@ -351,7 +384,10 @@ static bool createSim(GJGameLevel* level) {
     g_loadFrames = 0;
     g_level = level;
     mute(true);
+    pauseOtherMods();
+    g_creating = true;
     g_pl = PlayLayer::create(level, false);
+    g_creating = false;
     if (!g_pl) return false;
     g_pl->retain();
     g_phase = Phase::Loading;
@@ -395,11 +431,11 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
 };
 
 class $modify(ASPlayLayer, PlayLayer) {
-    bool isSim() { return g_pl && g_pl == this; }
+    bool isSim() { return g_creating || (g_pl && g_pl == this); }
 
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
         if (isSim()) {
-            if (obj != m_anticheatSpike && g_job.active && !g_job.dead) {
+            if (g_pl && obj != m_anticheatSpike && g_job.active && !g_job.dead) {
                 g_job.dead = true;
                 g_job.deathTick = (int)m_gameState.m_currentProgress;
             }
@@ -606,7 +642,7 @@ protected:
     void update(float) override {
         double budget = setting<int64_t>("frame-budget") / 1000.0;
         if (g_phase == Phase::Loading) {
-            for (int i = 0; i < 50 && !g_setupDone; ++i) g_pl->processCreateObjectsFromSetup();
+            for (int i = 0; i < 50 && !g_setupDone && g_pl; ++i) g_pl->processCreateObjectsFromSetup();
             if (g_setupDone) beginSolving();
             else if (++g_loadFrames > 1200) { g_phase = Phase::Failed; g_message = "Level took too long to load."; }
         }
