@@ -165,6 +165,7 @@ static void beginSolving() {
     g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
+    if (g_useSafe && !g_pl->m_isPracticeMode) g_pl->togglePracticeMode(true);   // GD's own switch, once
     startSim({}, 0, true);
 }
 
@@ -175,7 +176,7 @@ static void detachFromLevel(PlayLayer* pl) {
     g_job.active = false;
     clearAllSafe();   // our checkpoints were never added to the level; just release them
     if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
-    pl->m_isPracticeMode = false;
+    if (pl->m_isPracticeMode) pl->togglePracticeMode(false);
     g_exitingLayer = pl;   // keep it frozen and harmless while GD transitions out
     g_pl = nullptr;
 }

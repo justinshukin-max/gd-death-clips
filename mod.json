@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.2.0",
+	"version": "v1.2.1",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {

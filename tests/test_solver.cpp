@@ -131,6 +131,8 @@ struct PlayLayer : GJBaseGameLayer {
     int physicalObjects = 0;
     void storeCheckpoint(CheckpointObject*) { std::printf("!! storeCheckpoint must not be used\n"); std::abort(); }
     void removeCheckpoint(bool) { std::printf("!! removeCheckpoint must not be used\n"); std::abort(); }
+    int toggles = 0;
+    void togglePracticeMode(bool on) { toggles++; m_isPracticeMode = on; }
     // State GD's checkpoints do NOT restore (like item counters / timers):
     int itemCount = 0;
     std::vector<CheckpointObject*> autoreleasePool;
@@ -244,7 +246,7 @@ static Level makeLevel(std::mt19937& rng, bool withOrbs, bool withShip, bool wit
 }
 
 static double g_timeLimit = 120;
-struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; bool fellBackToExact = false; };
+struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; bool fellBackToExact = false; int toggles = 0; };
 
 static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     PlayLayer* pl = new PlayLayer();
@@ -259,6 +261,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     g_stallBatches = 0; g_lastTick = -1;
     g_result.clear(); g_message.clear();
     g_phase = Phase::Solving;
+    if (g_useSafe && !pl->m_isPracticeMode) pl->togglePracticeMode(true);   // as beginSolving() in main.cpp
     startSim({}, 0, true);
     int frames = 0;
     auto t0 = std::chrono::steady_clock::now();
@@ -279,6 +282,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
         if (el > g_timeLimit) { g_message = "TEST TIMEOUT"; break; }
     }
     Outcome o{g_phase, g_sims, g_result.size(), false, g_message};
+    o.toggles = pl->toggles;
     o.fellBackToExact = S_safe && !g_useSafe;
     if (g_phase == Phase::Done) o.replayOk = replayPasses(lvl, g_result);
     // same teardown as detachFromLevel() + the level being destroyed later
@@ -353,6 +357,7 @@ int main(int argc, char** argv) {
                 o.phase == Phase::Failed ? " — " + o.msg : "");
             bool ok = o.phase == Phase::Done ? o.replayOk : o.phase == Phase::Failed;
             check(ok, desc + (o.phase == Phase::Done ? (o.replayOk ? " | replay from start: passes" : " | replay from start: DIES") : ""));
+            check(o.toggles <= 6, std::format("practice mode switched only {} time(s) via togglePracticeMode", o.toggles));
             if (c.safe && !c.drift && !c.mismatch)
                 check(!o.fellBackToExact, "safe points stayed exact (item counter restored correctly)");
             check(g_liveCheckpoints == 0 && o.leftoverObjects == 0, std::format("no leaked checkpoints (live={}, leftover level objects={})", g_liveCheckpoints, o.leftoverObjects));

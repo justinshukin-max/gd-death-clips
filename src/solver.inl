@@ -117,6 +117,13 @@ static void releaseRetired() {
 }
 static void clearAllSafe() { clearSafeFrom(INT_MIN); }
 
+// Practice mode is switched only through GD's own togglePracticeMode (like the
+// pause-menu button), never by writing the flag: the toggle also sets up and tears
+// down the practice-mode objects GD's code expects.
+static void setPractice(bool on) {
+    if (g_pl && g_pl->m_isPracticeMode != on) g_pl->togglePracticeMode(on);
+}
+
 static bool heldAfter(std::vector<Input> const& in, int tick) {
     bool h = false;
     for (auto& i : in) { if (i.tick > tick) break; h = i.down; }
@@ -186,7 +193,7 @@ static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
 
     g_pl->m_checkpointArray->removeAllObjects();
     if (sp) {
-        g_pl->m_isPracticeMode = true;
+        setPractice(true);                             // checkpoints only load in practice mode
         g_pl->m_checkpointArray->addObject(sp->cp);   // only while GD respawns from it
         g_pl->resetLevel();
         g_pl->m_checkpointArray->removeObject(sp->cp);
@@ -208,7 +215,10 @@ static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
         g_failed.clear();
         g_pl->m_checkpointArray->removeAllObjects();
     }
-    g_pl->m_isPracticeMode = false;
+    // From the start. With safe points on, the level stays in practice mode and an
+    // empty checkpoint list makes GD respawn at the start; the final check
+    // (g_verifying) and exact mode run in normal mode.
+    setPractice(g_useSafe && !g_verifying);
     if (makeSafe) clearAllSafe();
     g_pl->resetLevel();
     g_job.next = 0;
