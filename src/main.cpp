@@ -420,6 +420,13 @@ static void beginSolving() {
 // Hooks (only affect the invisible simulation layer)
 // ---------------------------------------------------------------------------
 class $modify(ASBaseLayer, GJBaseGameLayer) {
+    // Block the low-level visibility pass too: GD also calls it outside
+    // PlayLayer::updateVisibility (e.g. when the level starts in a non-cube mode).
+    void preUpdateVisibility(float dt) {
+        if (g_creating || (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this)) return;
+        GJBaseGameLayer::preUpdateVisibility(dt);
+    }
+
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         bool sim = g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && g_phase == Phase::Solving && g_job.active;
         if (sim) {
