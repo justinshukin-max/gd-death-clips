@@ -32,7 +32,28 @@ static GJGameLevel* g_level = nullptr;
 static std::vector<Hook*> g_pausedHooks;
 static float g_savedMusic = -1.f, g_savedSfx = -1.f;
 
+struct SafeExtra {
+    std::unordered_map<int, int> items;
+    std::unordered_set<int> timers;
+    double timePlayed = 0;
+};
 #include "solver.inl"
+static void captureExtra(SafeExtra& e) {
+    if (!g_pl) return;
+    if (g_pl->m_effectManager) {
+        e.items = g_pl->m_effectManager->m_persistentItemCountMap;
+        e.timers = g_pl->m_effectManager->m_persistentTimerItemSet;
+    }
+    e.timePlayed = g_pl->m_timePlayed;
+}
+static void restoreExtra(SafeExtra const& e) {
+    if (!g_pl) return;
+    if (g_pl->m_effectManager) {
+        g_pl->m_effectManager->m_persistentItemCountMap = e.items;
+        g_pl->m_effectManager->m_persistentTimerItemSet = e.timers;
+    }
+    g_pl->m_timePlayed = e.timePlayed;
+}
 
 static void solverMute(bool on) {
     auto fm = FMODAudioEngine::sharedEngine();
@@ -141,7 +162,7 @@ static void beginSolving() {
     g_ctx.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
-    g_stallBatches = 0; g_lastTick = -1;
+    g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
     startSim({}, 0, true);
@@ -152,7 +173,7 @@ static void beginSolving() {
 static void detachFromLevel(PlayLayer* pl) {
     g_phase = Phase::Idle;
     g_job.active = false;
-    clearAllSafe();   // removes our checkpoints through GD's practice-mode delete
+    clearAllSafe();   // our checkpoints were never added to the level; just release them
     if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
     pl->m_isPracticeMode = false;
     g_exitingLayer = pl;   // keep it frozen and harmless while GD transitions out
@@ -375,7 +396,7 @@ protected:
                 m_detail->setString(fmt::format(
                     "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),
-                    g_useSafe ? "" : "\n(exact mode)").c_str());
+                    g_useSafe ? "" : "\n(exact mode: " + g_exactReason + ")").c_str());
                 if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}",
                     (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercent(), g_pl->m_player1->getPositionX(),
                     g_pl->m_player1->m_isShip ? "ship" : g_pl->m_player1->m_isBall ? "ball" : g_pl->m_player1->m_isBird ? "ufo" :

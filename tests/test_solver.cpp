@@ -48,6 +48,9 @@ struct CheckpointObject {
 struct FakeArray {
     std::vector<CheckpointObject*> v;
     void addObject(CheckpointObject* c) { c->retain(); v.push_back(c); }
+    void removeObject(CheckpointObject* c) {
+        for (size_t i = 0; i < v.size(); ++i) if (v[i] == c) { v.erase(v.begin() + i); c->release(); return; }
+    }
     void removeAllObjects() { for (auto c : v) c->release(); v.clear(); }
     unsigned count() const { return (unsigned)v.size(); }
     ~FakeArray() { removeAllObjects(); }
@@ -101,7 +104,7 @@ struct PlayLayer : GJBaseGameLayer {
     bool onOrb(int px) const { for (auto [a, b] : lvl.orbs) if (px >= a && px <= b) return true; return false; }
 
     void fullReset() {
-        x = 0; y = 0; vy = 0; robotHold = 0; ringUsed = false; holding = prevHolding = false;
+        x = 0; y = 0; vy = 0; robotHold = 0; ringUsed = false; holding = prevHolding = false; itemCount = 0;
         m_gameState.m_currentProgress = 0; m_levelEndAnimationStarted = false; p1.m_isOnGround = true;
     }
     void resetLevel() {
@@ -124,17 +127,12 @@ struct PlayLayer : GJBaseGameLayer {
         autoreleasePool.push_back(c); // "autoreleased": freed at end of frame unless retained
         return c;
     }
-    void storeCheckpoint(CheckpointObject* c) { m_checkpointArray->addObject(c); physicalObjects++; }
-    int physicalObjects = 0, removeCalls = 0;
-    void removeCheckpoint(bool first) {
-        removeCalls++;
-        if (!m_isPracticeMode) { std::printf("!! removeCheckpoint called outside practice mode\n"); std::abort(); }
-        if (m_checkpointArray->v.empty()) return;
-        auto c = first ? m_checkpointArray->v.front() : m_checkpointArray->v.back();
-        if (first) m_checkpointArray->v.erase(m_checkpointArray->v.begin()); else m_checkpointArray->v.pop_back();
-        physicalObjects--;
-        c->release();
-    }
+    // The solver must never add/remove physical checkpoint objects any more.
+    int physicalObjects = 0;
+    void storeCheckpoint(CheckpointObject*) { std::printf("!! storeCheckpoint must not be used\n"); std::abort(); }
+    void removeCheckpoint(bool) { std::printf("!! removeCheckpoint must not be used\n"); std::abort(); }
+    // State GD's checkpoints do NOT restore (like item counters / timers):
+    int itemCount = 0;
     std::vector<CheckpointObject*> autoreleasePool;
     void drainPool() { for (auto c : autoreleasePool) c->release(); autoreleasePool.clear(); }
 
@@ -167,6 +165,8 @@ struct PlayLayer : GJBaseGameLayer {
         rings.n = (onOrb(x) && !ringUsed) ? 1 : 0;
         p1.m_touchingRings = &rings;
         // deaths
+        if (x == 200) itemCount++;                       // pick up an item
+        if (x == 330 && itemCount != 1) die(); // gate: opens only if exactly one item was collected
         if (auto it = lvl.spikes.find(x); it != lvl.spikes.end() && y < it->second) die();
         if (pit && y < -10) die();
         for (auto [a, b, f, c] : lvl.corridors) if (x >= a && x < b && (y < f || y > c)) die();
@@ -181,7 +181,10 @@ struct PlayLayer : GJBaseGameLayer {
 };
 
 static void solverMute(bool) {}
+struct SafeExtra { int itemCount = 0; };
 #include "../src/solver.inl"
+static void captureExtra(SafeExtra& e) { e.itemCount = g_pl->itemCount; }
+static void restoreExtra(SafeExtra const& e) { g_pl->itemCount = e.itemCount; }
 
 // these mirror the destroyPlayer / processCommands hooks in main.cpp
 void PlayLayer::die() { if (g_pl == this) solverPlayerDied(m_gameState.m_currentProgress); }
@@ -208,6 +211,7 @@ static bool replayPasses(Level const& lvl, std::vector<Input> const& macro) {
         if (K_progressBeforePhysics) { pl.m_gameState.m_currentProgress++; pl.physics(); }
         else { pl.physics(); pl.m_gameState.m_currentProgress++; }
         // detect death the same way physics() does, but without solver hooks
+        if (pl.x == 330 && pl.itemCount != 1) died = true;
         if (auto it = lvl.spikes.find(pl.x); it != lvl.spikes.end() && pl.y < it->second) died = true;
         if (pl.inPit(pl.x) && pl.y < -10) died = true;
         for (auto [a, b, f, c] : lvl.corridors) if (pl.x >= a && pl.x < b && (pl.y < f || pl.y > c)) died = true;
@@ -240,7 +244,7 @@ static Level makeLevel(std::mt19937& rng, bool withOrbs, bool withShip, bool wit
 }
 
 static double g_timeLimit = 120;
-struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; };
+struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; bool fellBackToExact = false; };
 
 static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     PlayLayer* pl = new PlayLayer();
@@ -260,7 +264,11 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     auto t0 = std::chrono::steady_clock::now();
     double lastPrint = 0;
     while (g_phase == Phase::Solving && frames++ < maxFrames) {
+        bool wasSafe = g_useSafe, wasVerifying = g_verifying;
+        size_t safeCount = g_safe.size();
         stepSolver(0.02);
+        if (wasSafe && !g_useSafe && std::getenv("TRACE"))
+            std::printf("      TRACE fell back (%s) sims=%lld\n", g_exactReason.c_str(), g_sims), (void)wasVerifying, (void)safeCount;
         pl->drainPool();
         double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (el - lastPrint > 5 && g_timeLimit > 60) {
@@ -271,6 +279,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
         if (el > g_timeLimit) { g_message = "TEST TIMEOUT"; break; }
     }
     Outcome o{g_phase, g_sims, g_result.size(), false, g_message};
+    o.fellBackToExact = S_safe && !g_useSafe;
     if (g_phase == Phase::Done) o.replayOk = replayPasses(lvl, g_result);
     // same teardown as detachFromLevel() + the level being destroyed later
     g_phase = Phase::Idle; g_job.active = false;
@@ -344,12 +353,37 @@ int main(int argc, char** argv) {
                 o.phase == Phase::Failed ? " — " + o.msg : "");
             bool ok = o.phase == Phase::Done ? o.replayOk : o.phase == Phase::Failed;
             check(ok, desc + (o.phase == Phase::Done ? (o.replayOk ? " | replay from start: passes" : " | replay from start: DIES") : ""));
+            if (c.safe && !c.drift && !c.mismatch)
+                check(!o.fellBackToExact, "safe points stayed exact (item counter restored correctly)");
             check(g_liveCheckpoints == 0 && o.leftoverObjects == 0, std::format("no leaked checkpoints (live={}, leftover level objects={})", g_liveCheckpoints, o.leftoverObjects));
         }
     }
 
     // impossible level must stop cleanly, not hang or crash
     S_safe = true; K_progressBeforePhysics = false; K_drift = false; K_tickMismatch = false;
+    std::printf("== safe point restores state GD's checkpoint doesn't ==\n");
+    {
+        S_safe = true; K_drift = false; K_tickMismatch = false; K_progressBeforePhysics = false;
+        PlayLayer* pl = new PlayLayer();
+        pl->lvl.length = 600; pl->lvl.modes.push_back({0, CUBE}); pl->fullReset();
+        g_pl = pl; g_useSafe = true; g_phase = Phase::Solving; g_verifying = false;
+        startSim({}, 0, true);                      // run from the start, creating safe points
+        for (int i = 0; i < 100 && g_job.active && pl->x < 400; ++i) {
+            int before = pl->m_gameState.m_currentProgress, interval = (int)S["safe-interval"];
+            int steps = std::max(1, std::min(8, interval - (before % interval)));
+            g_stepping = true; pl->update(steps / 240.f); g_stepping = false;
+            if (g_wantSafeAt >= 0) { auto cp = pl->createCheckpoint(); cp->retain(); auto ex = std::make_shared<SafeExtra>(); captureExtra(*ex); g_safe.push_back({pl->m_gameState.m_currentProgress, g_job.lastBegin, cp, ex, g_job.next, g_job.appliedHash}); g_wantSafeAt = -1; }
+            pl->drainPool();
+        }
+        check(pl->itemCount == 1, std::format("item collected during the run (count={})", pl->itemCount));
+        startSim({{195, true}, {196, false}}, 195, true);   // new input at 195 -> must reload from tick 180 (before the item)
+        check(pl->m_gameState.m_currentProgress == 180, std::format("reloaded at tick 180 (got {})", pl->m_gameState.m_currentProgress));
+        check(pl->itemCount == 0, std::format("item counter rolled back with the safe point (count={})", pl->itemCount));
+        int pointsLeft = (int)g_safe.size();
+        check(pointsLeft == 3, std::format("checkpoints made with the old inputs after tick 195 were discarded ({} left: 60/120/180)", pointsLeft));
+        g_phase = Phase::Idle; g_job.active = false; clearAllSafe(); g_pl = nullptr; delete pl;
+        check(g_liveCheckpoints == 0, "no leaked checkpoints");
+    }
     std::printf("== impossible level ==\n");
     {
         Level L; L.length = 600; L.modes.push_back({0, CUBE}); L.spikes[300] = 100000;
