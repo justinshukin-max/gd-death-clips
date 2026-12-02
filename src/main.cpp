@@ -27,26 +27,6 @@
 using namespace geode::prelude;
 
 
-// ---------------------------------------------------------------------------
-// Windows structured exception guard. GD's visibility code dereferences a null
-// pointer for some objects when the level isn't the one on screen. That fault is
-// a plain read of address 0 (nothing gets written), so we can safely catch it
-// instead of letting it take down the game.
-// ---------------------------------------------------------------------------
-#ifndef EXCEPTION_EXECUTE_HANDLER
-#define EXCEPTION_EXECUTE_HANDLER 1
-#endif
-using GuardFn = void (*)(void*, float);
-static int g_visFaults = 0;
-static int guardedCall(GuardFn fn, void* obj, float dt) {
-#ifdef GEODE_IS_WINDOWS
-    __try { fn(obj, dt); return 0; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 1; }
-#else
-    fn(obj, dt); return 0;
-#endif
-}
-
 template <class T> static T setting(char const* k) { return Mod::get()->getSettingValue<T>(k); }
 
 // ---------------------------------------------------------------------------
@@ -83,15 +63,11 @@ enum class Phase { Idle, Loading, Solving, Done, Failed };
 
 static Phase g_phase = Phase::Idle;
 static PlayLayer* g_pl = nullptr;      // the invisible simulation layer
-static bool g_setupDone = false;
-static bool g_creating = false;
 static bool g_stepping = false;
 static bool g_internalClick = false;
-static CCScene* g_scene = nullptr;
 static int g_stallBatches = 0;
 static int g_lastTick = -1;
 static std::vector<Hook*> g_pausedHooks;
-static int g_loadFrames = 0;
 static std::string g_message;
 
 static SimJob g_job;
@@ -347,13 +323,8 @@ static void stepSolver(double budgetSec) {
         int steps = batch;
         if (g_job.makeSafe) steps = std::max(1, std::min(steps, interval - (before % interval)));
         g_stepping = true;
-        int fault = guardedCall([](void* p, float d) { static_cast<PlayLayer*>(p)->update(d); }, g_pl, steps / 240.f);
+        g_pl->update(steps / 240.f);
         g_stepping = false;
-        if (fault) {
-            finish(Phase::Failed, fmt::format("GD faulted inside the hidden level at tick {} ({}%).\nStopped safely instead of crashing.",
-                (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercentInt()));
-            return;
-        }
         int tick = (int)g_pl->m_gameState.m_currentProgress;
         if (tick == g_lastTick) {
             if (++g_stallBatches > 2000) { finish(Phase::Failed, fmt::format("The level stopped advancing at tick {} ({}%).", tick, g_pl->getCurrentPercentInt())); return; }
@@ -409,60 +380,71 @@ static void resumeOtherMods() {
 }
 
 // ---------------------------------------------------------------------------
-// Off-screen level lifecycle
+// Level lifecycle: GD opens the level normally (its only reliable code path),
+// AutoSolver hides it behind a full-screen solver screen and drives it.
 // ---------------------------------------------------------------------------
-static void destroySim() {
-    clearAllSafe();
-    if (g_pl) {
-        if (g_pl->m_checkpointArray) g_pl->m_checkpointArray->removeAllObjects();
-        auto gm = GameManager::get();
-        if (g_scene) { g_scene->onExit(); g_scene->removeAllChildrenWithCleanup(true); g_scene->release(); g_scene = nullptr; }
-        g_pl->release();
-        if (gm->m_playLayer == g_pl) gm->m_playLayer = nullptr;
-        if (gm->m_gameLayer == g_pl) gm->m_gameLayer = nullptr;
-        g_pl = nullptr;
-    }
-    releaseRetired(); // safe now: the level that referenced them is gone
-    mute(false);
-    resumeOtherMods();
-    g_phase = Phase::Idle;
-}
+static bool g_pending = false;
+static Ref<PlayLayer> g_quitting = nullptr; // keep blocking updates while leaving
 
-static bool createSim(GJGameLevel* level) {
-    g_setupDone = false;
-    g_loadFrames = 0;
-    g_level = level;
-    mute(true);
-    pauseOtherMods();
-    g_creating = true;
-    g_pl = PlayLayer::create(level, false);
-    g_creating = false;
-    if (!g_pl) return false;
-    g_pl->retain();
-    // Give the level a real (never displayed) scene and "enter" it, so GD's code
-    // sees the same running node tree it has in normal play.
-    g_scene = CCScene::create();
-    g_scene->retain();
-    g_scene->addChild(g_pl);
-    g_scene->onEnter();
-    g_phase = Phase::Loading;
-    return true;
+// Stats snapshot so thousands of simulated attempts/jumps don't land on your profile
+struct StatSnap {
+    bool valid = false;
+    int statJumps = 0, statAttempts = 0;
+    geode::SeedValueRSV attempts, jumps, clicks, attemptTime;
+};
+static StatSnap g_snap;
+
+static void snapshotStats(GJGameLevel* lvl) {
+    auto gsm = GameStatsManager::sharedState();
+    g_snap.statJumps = gsm->getStat("1");
+    g_snap.statAttempts = gsm->getStat("2");
+    g_snap.attempts = lvl->m_attempts; g_snap.jumps = lvl->m_jumps;
+    g_snap.clicks = lvl->m_clicks; g_snap.attemptTime = lvl->m_attemptTime;
+    g_snap.valid = true;
+}
+static void restoreStats() {
+    if (!g_snap.valid || !g_level) return;
+    auto gsm = GameStatsManager::sharedState();
+    gsm->setStat("1", g_snap.statJumps);
+    gsm->setStat("2", g_snap.statAttempts);
+    g_level->m_attempts = g_snap.attempts; g_level->m_jumps = g_snap.jumps;
+    g_level->m_clicks = g_snap.clicks; g_level->m_attemptTime = g_snap.attemptTime;
+    g_snap.valid = false;
 }
 
 static void beginSolving() {
-    g_pl->startGame();
     if (g_pl->m_isPlatformer) { finish(Phase::Failed, "Platformer levels aren't supported."); return; }
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
     g_ctx.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
-    g_stallBatches = 0; g_lastTick = -1; g_visFaults = 0;
+    g_stallBatches = 0; g_lastTick = -1;
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
     startSim({}, 0, true);
 }
 
+static void endSolve() {
+    g_phase = Phase::Idle;
+    g_job.active = false;
+    if (g_pl) {
+        auto pl = g_pl;
+        // retired checkpoints stay referenced by the level until it is destroyed
+        while (!g_safe.empty()) { g_retired.push_back(g_safe.back().cp); g_safe.pop_back(); }
+        if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
+        pl->m_isPracticeMode = false;
+        g_quitting = pl;
+        g_pl = nullptr;
+        pl->onQuit();
+    }
+    restoreStats();
+    mute(false);
+    resumeOtherMods();
+}
+
+class SolverPopup;
+static void showSolverPopup();
 // ---------------------------------------------------------------------------
 // Hooks (only affect the invisible simulation layer)
 // ---------------------------------------------------------------------------
@@ -472,15 +454,8 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
     // and ignore real touches/keys.
     void update(float dt) {
         if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_stepping) return;
+        if (g_quitting && static_cast<GJBaseGameLayer*>(g_quitting.data()) == this) return;
         GJBaseGameLayer::update(dt);
-    }
-    void preUpdateVisibility(float dt) {
-        if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this) {
-            if (guardedCall([](void* p, float d) { static_cast<ASBaseLayer*>(p)->GJBaseGameLayer::preUpdateVisibility(d); }, this, dt))
-                g_visFaults++;
-            return;
-        }
-        GJBaseGameLayer::preUpdateVisibility(dt);
     }
     void handleButton(bool down, int button, bool p1) {
         if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_internalClick) return;
@@ -507,8 +482,7 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
 };
 
 class $modify(ASPlayLayer, PlayLayer) {
-    struct Fields { bool finished = false; };
-    bool isSim() { return g_creating || (g_pl && g_pl == this); }
+    bool isSim() { return g_pl && g_pl == this; }
 
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
         if (isSim()) {
@@ -528,18 +502,18 @@ class $modify(ASPlayLayer, PlayLayer) {
         if (isSim()) return; // silent
         PlayLayer::startMusic();
     }
-    void createObjectsFromSetupFinished() {
-        if (isSim()) {
-            if (m_fields->finished) return;
-            m_fields->finished = true;
-            g_setupDone = true;
-        }
-        PlayLayer::createObjectsFromSetupFinished();
+    void startGame() {
+        bool solve = g_pending;
+        if (solve) { g_pending = false; g_pl = this; }   // set first so music/death hooks see it
+        PlayLayer::startGame();
+        if (!solve) return;
+        this->setVisible(false);   // never shown: the solver screen covers everything
+        mute(true);
+        showSolverPopup();
+        beginSolving();
     }
-    void setupHasCompleted() {
-        PlayLayer::setupHasCompleted();
-        if (isSim()) g_setupDone = true;
-    }
+    void updateAttempts() { if (!isSim()) PlayLayer::updateAttempts(); }
+    void pauseGame(bool unfocused) { if (!isSim()) PlayLayer::pauseGame(unfocused); }
 };
 
 // ---------------------------------------------------------------------------
@@ -668,15 +642,16 @@ protected:
     CCLayerColor* m_barFill = nullptr;
     CCMenu* m_exportMenu = nullptr;
     float m_barWidth = 300.f;
-    Ref<GJGameLevel> m_levelRef;
-
-    bool init(GJGameLevel* level) {
+    bool init() {
         if (!Popup::init(360.f, 220.f)) return false;
-        m_levelRef = level;
+        // opaque full-screen backdrop: the level behind is never visible
+        auto win = CCDirector::get()->getWinSize();
+        auto backdrop = CCLayerColor::create({12, 14, 30, 255}, win.width, win.height);
+        this->addChild(backdrop, -100);
         this->setTitle("AutoSolver");
         auto size = m_mainLayer->getContentSize();
 
-        m_status = CCLabelBMFont::create("Loading level...", "goldFont.fnt");
+        m_status = CCLabelBMFont::create("Solving...", "goldFont.fnt");
         m_status->setScale(0.6f);
         m_status->setPosition({size.width / 2, size.height - 62});
         m_mainLayer->addChild(m_status);
@@ -714,10 +689,6 @@ protected:
         }
         m_mainLayer->addChild(m_exportMenu);
 
-        if (!createSim(level)) {
-            g_phase = Phase::Failed;
-            g_message = "Couldn't load the level.";
-        }
         this->scheduleUpdate();
         return true;
     }
@@ -729,17 +700,6 @@ protected:
 
     void update(float) override {
         double budget = setting<int64_t>("frame-budget") / 1000.0;
-        if (g_phase == Phase::Loading) {
-            for (int i = 0; i < 50 && !g_setupDone && g_pl; ++i) {
-                // Only ask GD to create more objects while some are actually left.
-                // Calling it after everything exists re-runs the "finished" step,
-                // which clears arrays that are already gone (the crash in the log).
-                if ((size_t)g_pl->m_objectsCreated >= g_pl->m_objectStrings.size()) { g_setupDone = true; break; }
-                g_pl->processCreateObjectsFromSetup();
-            }
-            if (g_setupDone) beginSolving();
-            else if (++g_loadFrames > 1200) { g_phase = Phase::Failed; g_message = "Level took too long to load."; }
-        }
         if (g_phase == Phase::Solving) stepSolver(budget);
 
         double t = now();
@@ -748,18 +708,17 @@ protected:
             g_simsWindow = 0; g_windowStart = t;
         }
         switch (g_phase) {
-            case Phase::Loading: m_status->setString("Loading level..."); break;
             case Phase::Solving:
                 m_status->setString(g_verifying ? "Verifying 100% from the start..." : "Solving...");
                 m_detail->setString(fmt::format(
                     "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),
                     g_useSafe ? "" : "\n(exact mode)").c_str());
-                if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}  vis-faults {}",
+                if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}",
                     (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercent(), g_pl->m_player1->getPositionX(),
                     g_pl->m_player1->m_isShip ? "ship" : g_pl->m_player1->m_isBall ? "ball" : g_pl->m_player1->m_isBird ? "ufo" :
                     g_pl->m_player1->m_isDart ? "wave" : g_pl->m_player1->m_isRobot ? "robot" : g_pl->m_player1->m_isSpider ? "spider" :
-                    g_pl->m_player1->m_isSwing ? "swing" : "cube", g_visFaults).c_str());
+                    g_pl->m_player1->m_isSwing ? "swing" : "cube").c_str());
                 break;
             case Phase::Done:
                 m_status->setString("Solved!");
@@ -776,40 +735,43 @@ protected:
             default: break;
         }
         m_barFill->setContentSize({m_barWidth * std::clamp(g_bestPercent, 0, 100) / 100.f, 14});
-        // free the hidden level once finished (the result is kept)
-        if ((g_phase == Phase::Done || g_phase == Phase::Failed) && g_pl) {
-            auto p = g_phase; auto msg = g_message;
-            destroySim();
-            g_phase = p; g_message = msg;
-        }
+        if (g_phase == Phase::Done || g_phase == Phase::Failed) mute(false);
     }
 
 public:
-    static SolverPopup* create(GJGameLevel* level) {
+    static SolverPopup* create() {
         auto ret = new SolverPopup();
-        if (ret->init(level)) { ret->autorelease(); return ret; }
+        if (ret->init()) { ret->autorelease(); return ret; }
         delete ret;
         return nullptr;
     }
 
     void onClose(CCObject* sender) override {
         this->unscheduleUpdate();
-        destroySim();
         Popup::onClose(sender);
+        endSolve();   // leave the level and go back to the level page
     }
 };
+
+static void showSolverPopup() { if (auto p = SolverPopup::create()) p->show(); }
 
 // ---------------------------------------------------------------------------
 // Level page button
 // ---------------------------------------------------------------------------
-static void openSolver(GJGameLevel* level) {
-    if (!level) return;
-    if (std::string(level->m_levelString).empty()) {
+static bool prepareSolve(GJGameLevel* level) {
+    if (!level || g_pl || g_pending) return false;
+    if (level->m_levelString.empty()) {
         FLAlertLayer::create("AutoSolver", "Download the level first (it needs the level data).", "OK")->show();
-        return;
+        return false;
     }
-    if (g_pl) return;
-    if (auto p = SolverPopup::create(level)) p->show();
+    releaseRetired();          // checkpoints from a previous solve (that level is gone now)
+    g_quitting = nullptr;
+    g_level = level;
+    g_result.clear();
+    snapshotStats(level);
+    pauseOtherMods();          // other mods' gameplay hooks stay off while solving
+    g_pending = true;
+    return true;
 }
 
 static void addButton(CCNode* layer, CCObject* target, SEL_MenuHandler sel) {
@@ -829,7 +791,7 @@ class $modify(ASLevelInfo, LevelInfoLayer) {
         addButton(this, this, menu_selector(ASLevelInfo::onAutoSolve));
         return true;
     }
-    void onAutoSolve(CCObject*) { openSolver(m_level); }
+    void onAutoSolve(CCObject* s) { if (prepareSolve(m_level)) this->onPlay(s); }
 };
 
 class $modify(ASEditLevel, EditLevelLayer) {
@@ -838,5 +800,5 @@ class $modify(ASEditLevel, EditLevelLayer) {
         addButton(this, this, menu_selector(ASEditLevel::onAutoSolve));
         return true;
     }
-    void onAutoSolve(CCObject*) { openSolver(m_level); }
+    void onAutoSolve(CCObject* s) { if (prepareSolve(m_level)) this->onPlay(s); }
 };

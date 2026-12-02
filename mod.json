@@ -1,18 +1,61 @@
 {
 	"geode": "6.1.0",
-	"gd": { "win": "2.2091" },
+	"gd": {
+		"win": "2.2091"
+	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.0.7",
+	"version": "v1.1.0",
 	"developer": "Jim",
-	"description": "Solves levels from the level page without opening them, using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
+	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
-		"max-sims": { "type": "int", "name": "Max Simulations", "default": 2000000, "min": 1000, "max": 100000000 },
-		"search-back": { "type": "int", "name": "Search Window (ticks)", "description": "How far before a death (240 TPS ticks) to try inputs.", "default": 90, "min": 5, "max": 480 },
-		"lookahead": { "type": "int", "name": "Survival Lookahead (ticks)", "default": 60, "min": 5, "max": 480 },
-		"safe-interval": { "type": "int", "name": "Safe Point Interval (ticks)", "default": 60, "min": 10, "max": 2400 },
-		"ticks-per-batch": { "type": "int", "name": "Ticks Per Batch", "default": 8, "min": 1, "max": 60 },
-		"frame-budget": { "type": "int", "name": "Simulation Time Per Frame (ms)", "default": 25, "min": 2, "max": 100 },
-		"safe-points": { "type": "bool", "name": "Use Safe Points", "default": true }
+		"max-sims": {
+			"type": "int",
+			"name": "Max Simulations",
+			"default": 2000000,
+			"min": 1000,
+			"max": 100000000
+		},
+		"search-back": {
+			"type": "int",
+			"name": "Search Window (ticks)",
+			"description": "How far before a death (240 TPS ticks) to try inputs.",
+			"default": 90,
+			"min": 5,
+			"max": 480
+		},
+		"lookahead": {
+			"type": "int",
+			"name": "Survival Lookahead (ticks)",
+			"default": 60,
+			"min": 5,
+			"max": 480
+		},
+		"safe-interval": {
+			"type": "int",
+			"name": "Safe Point Interval (ticks)",
+			"default": 60,
+			"min": 10,
+			"max": 2400
+		},
+		"ticks-per-batch": {
+			"type": "int",
+			"name": "Ticks Per Batch",
+			"default": 8,
+			"min": 1,
+			"max": 60
+		},
+		"frame-budget": {
+			"type": "int",
+			"name": "Simulation Time Per Frame (ms)",
+			"default": 25,
+			"min": 2,
+			"max": 100
+		},
+		"safe-points": {
+			"type": "bool",
+			"name": "Use Safe Points",
+			"default": true
+		}
 	}
 }
