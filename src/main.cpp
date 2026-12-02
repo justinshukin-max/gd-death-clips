@@ -26,6 +26,27 @@
 
 using namespace geode::prelude;
 
+
+// ---------------------------------------------------------------------------
+// Windows structured exception guard. GD's visibility code dereferences a null
+// pointer for some objects when the level isn't the one on screen. That fault is
+// a plain read of address 0 (nothing gets written), so we can safely catch it
+// instead of letting it take down the game.
+// ---------------------------------------------------------------------------
+#ifndef EXCEPTION_EXECUTE_HANDLER
+#define EXCEPTION_EXECUTE_HANDLER 1
+#endif
+using GuardFn = void (*)(void*, float);
+static int g_visFaults = 0;
+static int guardedCall(GuardFn fn, void* obj, float dt) {
+#ifdef GEODE_IS_WINDOWS
+    __try { fn(obj, dt); return 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 1; }
+#else
+    fn(obj, dt); return 0;
+#endif
+}
+
 template <class T> static T setting(char const* k) { return Mod::get()->getSettingValue<T>(k); }
 
 // ---------------------------------------------------------------------------
@@ -326,8 +347,13 @@ static void stepSolver(double budgetSec) {
         int steps = batch;
         if (g_job.makeSafe) steps = std::max(1, std::min(steps, interval - (before % interval)));
         g_stepping = true;
-        g_pl->update(steps / 240.f);
+        int fault = guardedCall([](void* p, float d) { static_cast<PlayLayer*>(p)->update(d); }, g_pl, steps / 240.f);
         g_stepping = false;
+        if (fault) {
+            finish(Phase::Failed, fmt::format("GD faulted inside the hidden level at tick {} ({}%).\nStopped safely instead of crashing.",
+                (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercentInt()));
+            return;
+        }
         int tick = (int)g_pl->m_gameState.m_currentProgress;
         if (tick == g_lastTick) {
             if (++g_stallBatches > 2000) { finish(Phase::Failed, fmt::format("The level stopped advancing at tick {} ({}%).", tick, g_pl->getCurrentPercentInt())); return; }
@@ -431,7 +457,7 @@ static void beginSolving() {
     g_ctx.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
-    g_stallBatches = 0; g_lastTick = -1;
+    g_stallBatches = 0; g_lastTick = -1; g_visFaults = 0;
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
     startSim({}, 0, true);
@@ -447,6 +473,14 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
     void update(float dt) {
         if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_stepping) return;
         GJBaseGameLayer::update(dt);
+    }
+    void preUpdateVisibility(float dt) {
+        if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this) {
+            if (guardedCall([](void* p, float d) { static_cast<ASBaseLayer*>(p)->GJBaseGameLayer::preUpdateVisibility(d); }, this, dt))
+                g_visFaults++;
+            return;
+        }
+        GJBaseGameLayer::preUpdateVisibility(dt);
     }
     void handleButton(bool down, int button, bool p1) {
         if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_internalClick) return;
@@ -721,11 +755,11 @@ protected:
                     "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),
                     g_useSafe ? "" : "\n(exact mode)").c_str());
-                if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}",
+                if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}  vis-faults {}",
                     (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercent(), g_pl->m_player1->getPositionX(),
                     g_pl->m_player1->m_isShip ? "ship" : g_pl->m_player1->m_isBall ? "ball" : g_pl->m_player1->m_isBird ? "ufo" :
                     g_pl->m_player1->m_isDart ? "wave" : g_pl->m_player1->m_isRobot ? "robot" : g_pl->m_player1->m_isSpider ? "spider" :
-                    g_pl->m_player1->m_isSwing ? "swing" : "cube").c_str());
+                    g_pl->m_player1->m_isSwing ? "swing" : "cube", g_visFaults).c_str());
                 break;
             case Phase::Done:
                 m_status->setString("Solved!");
