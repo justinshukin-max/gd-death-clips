@@ -304,7 +304,7 @@ protected:
     CCLayerColor* m_barFill = nullptr;
     CCMenu* m_exportMenu = nullptr;
     float m_barWidth = 300.f;
-    bool init() {
+    bool initSolver() {
         if (!Popup::init(360.f, 220.f)) return false;
         // opaque full-screen backdrop: the level behind is never visible
         auto win = CCDirector::get()->getWinSize();
@@ -403,7 +403,7 @@ protected:
 public:
     static SolverPopup* create() {
         auto ret = new SolverPopup();
-        if (ret->init()) { ret->autorelease(); return ret; }
+        if (ret->initSolver()) { ret->autorelease(); return ret; }
         delete ret;
         return nullptr;
     }
