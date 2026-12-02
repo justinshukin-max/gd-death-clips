@@ -3,7 +3,7 @@
 	"gd": { "win": "2.2091" },
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.0.5",
+	"version": "v1.0.6",
 	"developer": "Jim",
 	"description": "Solves levels from the level page without opening them, using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {

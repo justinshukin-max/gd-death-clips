@@ -64,6 +64,11 @@ static Phase g_phase = Phase::Idle;
 static PlayLayer* g_pl = nullptr;      // the invisible simulation layer
 static bool g_setupDone = false;
 static bool g_creating = false;
+static bool g_stepping = false;
+static bool g_internalClick = false;
+static CCScene* g_scene = nullptr;
+static int g_stallBatches = 0;
+static int g_lastTick = -1;
 static std::vector<Hook*> g_pausedHooks;
 static int g_loadFrames = 0;
 static std::string g_message;
@@ -155,7 +160,9 @@ static void recordCtx(int tick) {
 }
 
 static void click(bool down) {
+    g_internalClick = true;
     g_pl->GJBaseGameLayer::handleButton(down, 1, true);
+    g_internalClick = false;
     g_job.held = down;
 }
 
@@ -318,8 +325,14 @@ static void stepSolver(double budgetSec) {
         int before = (int)g_pl->m_gameState.m_currentProgress;
         int steps = batch;
         if (g_job.makeSafe) steps = std::max(1, std::min(steps, interval - (before % interval)));
+        g_stepping = true;
         g_pl->update(steps / 240.f);
+        g_stepping = false;
         int tick = (int)g_pl->m_gameState.m_currentProgress;
+        if (tick == g_lastTick) {
+            if (++g_stallBatches > 2000) { finish(Phase::Failed, fmt::format("The level stopped advancing at tick {} ({}%).", tick, g_pl->getCurrentPercentInt())); return; }
+        } else { g_stallBatches = 0; g_lastTick = tick; }
+        if (g_pl->getCurrentPercent() >= 100.f) g_job.won = true;
 
         if (g_wantSafeAt >= 0 && !g_job.dead && !g_job.won && !g_pl->m_levelEndAnimationStarted) {
             if (auto cp = g_pl->createCheckpoint()) {
@@ -377,6 +390,7 @@ static void destroySim() {
     if (g_pl) {
         if (g_pl->m_checkpointArray) g_pl->m_checkpointArray->removeAllObjects();
         auto gm = GameManager::get();
+        if (g_scene) { g_scene->onExit(); g_scene->removeAllChildrenWithCleanup(true); g_scene->release(); g_scene = nullptr; }
         g_pl->release();
         if (gm->m_playLayer == g_pl) gm->m_playLayer = nullptr;
         if (gm->m_gameLayer == g_pl) gm->m_gameLayer = nullptr;
@@ -399,6 +413,12 @@ static bool createSim(GJGameLevel* level) {
     g_creating = false;
     if (!g_pl) return false;
     g_pl->retain();
+    // Give the level a real (never displayed) scene and "enter" it, so GD's code
+    // sees the same running node tree it has in normal play.
+    g_scene = CCScene::create();
+    g_scene->retain();
+    g_scene->addChild(g_pl);
+    g_scene->onEnter();
     g_phase = Phase::Loading;
     return true;
 }
@@ -411,6 +431,7 @@ static void beginSolving() {
     g_ctx.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
+    g_stallBatches = 0; g_lastTick = -1;
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
     startSim({}, 0, true);
@@ -420,11 +441,16 @@ static void beginSolving() {
 // Hooks (only affect the invisible simulation layer)
 // ---------------------------------------------------------------------------
 class $modify(ASBaseLayer, GJBaseGameLayer) {
-    // Block the low-level visibility pass too: GD also calls it outside
-    // PlayLayer::updateVisibility (e.g. when the level starts in a non-cube mode).
-    void preUpdateVisibility(float dt) {
-        if (g_creating || (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this)) return;
-        GJBaseGameLayer::preUpdateVisibility(dt);
+    // The hidden level is in a running (but never displayed) scene, so cocos
+    // schedules it like a normal level. Only let it advance when the solver steps it,
+    // and ignore real touches/keys.
+    void update(float dt) {
+        if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_stepping) return;
+        GJBaseGameLayer::update(dt);
+    }
+    void handleButton(bool down, int button, bool p1) {
+        if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_internalClick) return;
+        GJBaseGameLayer::handleButton(down, button, p1);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
@@ -464,15 +490,6 @@ class $modify(ASPlayLayer, PlayLayer) {
         if (isSim()) { g_job.won = true; return; }
         PlayLayer::levelComplete();
     }
-    // The hidden layer is never drawn, so skip GD's visibility pass entirely.
-    // It only decides which sprites to show; collisions/orbs/portals/triggers are
-    // handled elsewhere. This pass was the crash site (preUpdateVisibility) and is
-    // also the most expensive part of an update.
-    void updateVisibility(float dt) {
-        if (isSim()) return;
-        PlayLayer::updateVisibility(dt);
-    }
-
     void startMusic() {
         if (isSim()) return; // silent
         PlayLayer::startMusic();
@@ -613,6 +630,7 @@ class SolverPopup : public Popup {
 protected:
     CCLabelBMFont* m_status = nullptr;
     CCLabelBMFont* m_detail = nullptr;
+    CCLabelBMFont* m_diag = nullptr;
     CCLayerColor* m_barFill = nullptr;
     CCMenu* m_exportMenu = nullptr;
     float m_barWidth = 300.f;
@@ -634,6 +652,12 @@ protected:
         m_detail->setAlignment(kCCTextAlignmentCenter);
         m_detail->setPosition({size.width / 2, size.height - 100});
         m_mainLayer->addChild(m_detail);
+
+        m_diag = CCLabelBMFont::create("", "chatFont.fnt");
+        m_diag->setScale(0.6f);
+        m_diag->setColor({200, 200, 200});
+        m_diag->setPosition({size.width / 2, 96});
+        m_mainLayer->addChild(m_diag);
 
         auto barBg = CCLayerColor::create({0, 0, 0, 120}, m_barWidth, 14);
         barBg->setPosition({(size.width - m_barWidth) / 2, 70});
@@ -697,6 +721,11 @@ protected:
                     "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),
                     g_useSafe ? "" : "\n(exact mode)").c_str());
+                if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}",
+                    (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercent(), g_pl->m_player1->getPositionX(),
+                    g_pl->m_player1->m_isShip ? "ship" : g_pl->m_player1->m_isBall ? "ball" : g_pl->m_player1->m_isBird ? "ufo" :
+                    g_pl->m_player1->m_isDart ? "wave" : g_pl->m_player1->m_isRobot ? "robot" : g_pl->m_player1->m_isSpider ? "spider" :
+                    g_pl->m_player1->m_isSwing ? "swing" : "cube").c_str());
                 break;
             case Phase::Done:
                 m_status->setString("Solved!");
