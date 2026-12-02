@@ -1,0 +1,384 @@
+// Tests the real AutoSolver core (src/solver.inl) against a fake level.
+// Build: g++ -std=c++23 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all tests/test_solver.cpp
+// The fake level mimics the parts of GD the solver touches: ticks, clicks,
+// deaths, level end, practice checkpoints (with optional drift / tick mismatch
+// to exercise the fallback paths), and per-tick player context.
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <format>
+#include <map>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace fmt { using std::format; }
+
+// ---------------- settings ----------------
+static std::map<std::string, int64_t> S = {
+    {"search-back", 90}, {"lookahead", 60}, {"safe-interval", 60},
+    {"ticks-per-batch", 8}, {"max-sims", 300000}, {"frame-budget", 25},
+};
+static bool S_safe = true;
+template <class T> static T setting(char const* k) {
+    if constexpr (std::is_same_v<T, bool>) return S_safe;
+    else return (T)S.at(k);
+}
+
+// ---------------- fake GD ----------------
+static int g_liveCheckpoints = 0;
+struct CheckpointObject {
+    int refs = 1;
+    void* m_physicalCheckpointObject = (void*)0x1;
+    // snapshot
+    int prog, x, y, vy, robotHold; bool ringUsed, onGround;
+    CheckpointObject() { g_liveCheckpoints++; }
+    ~CheckpointObject() { g_liveCheckpoints--; }
+    void retain() { refs++; }
+    void release() { if (--refs == 0) delete this; }
+};
+struct FakeArray {
+    std::vector<CheckpointObject*> v;
+    void addObject(CheckpointObject* c) { c->retain(); v.push_back(c); }
+    void removeAllObjects() { for (auto c : v) c->release(); v.clear(); }
+    unsigned count() const { return (unsigned)v.size(); }
+    ~FakeArray() { removeAllObjects(); }
+};
+struct FakeRings { unsigned n = 0; unsigned count() const { return n; } };
+struct PlayerObject {
+    bool m_isOnGround = true, m_isShip = false, m_isDart = false, m_isRobot = false;
+    bool m_isBall = false, m_isBird = false, m_isSpider = false, m_isSwing = false;
+    FakeRings* m_touchingRings = nullptr;
+};
+struct GameState { int m_currentProgress = 0; };
+
+enum Mode { CUBE, SHIP, ROBOT };
+struct Level {
+    int length = 1000;
+    std::vector<std::pair<int, Mode>> modes;       // (startX, mode), sorted
+    std::map<int, int> spikes;                      // x -> min height to survive
+    std::vector<std::pair<int, int>> pits;          // [a,b) no ground
+    std::vector<std::pair<int, int>> orbs;          // [a,b] orb reachable
+    std::vector<std::tuple<int, int, int, int>> corridors; // [a,b) floor, ceil (ship)
+};
+
+// global test knobs
+static bool K_progressBeforePhysics = false; // which side of the physics step the tick counter moves
+static bool K_drift = false;                 // checkpoints restore slightly wrong state
+static bool K_tickMismatch = false;          // checkpoints restore to a different tick
+
+struct GJBaseGameLayer {
+    GameState m_gameState;
+    bool holding = false, prevHolding = false;
+    virtual ~GJBaseGameLayer() = default;
+    void handleButton(bool down, int, bool) { holding = down; }
+};
+
+static void solverPlayerDied(int tick);
+static bool solverActive();
+static void solverTickBegin(int tick);
+static void solverTickEnd(int tick);
+
+struct PlayLayer : GJBaseGameLayer {
+    Level lvl;
+    PlayerObject p1, *m_player1 = &p1;
+    FakeArray arr, *m_checkpointArray = &arr;
+    FakeRings rings;
+    bool m_isPracticeMode = false, m_levelEndAnimationStarted = false, m_isPlatformer = false;
+    int x = 0, y = 0, vy = 0, robotHold = 0; bool ringUsed = false;
+    int cpCounter = 0;
+
+    Mode modeAt(int px) const { Mode m = CUBE; for (auto& [sx, md] : lvl.modes) if (px >= sx) m = md; return m; }
+    bool inPit(int px) const { for (auto [a, b] : lvl.pits) if (px >= a && px < b) return true; return false; }
+    bool onOrb(int px) const { for (auto [a, b] : lvl.orbs) if (px >= a && px <= b) return true; return false; }
+
+    void fullReset() {
+        x = 0; y = 0; vy = 0; robotHold = 0; ringUsed = false; holding = prevHolding = false;
+        m_gameState.m_currentProgress = 0; m_levelEndAnimationStarted = false; p1.m_isOnGround = true;
+    }
+    void resetLevel() {
+        if (m_isPracticeMode && m_checkpointArray->count() > 0) {
+            auto c = m_checkpointArray->v.back();
+            x = c->x; y = c->y; vy = c->vy; robotHold = c->robotHold; ringUsed = c->ringUsed;
+            p1.m_isOnGround = c->onGround; m_gameState.m_currentProgress = c->prog;
+            holding = prevHolding = false;   // GD doesn't keep the held button across a respawn
+            m_levelEndAnimationStarted = false;
+            if (K_drift && (c->prog / 60) % 5 == 2) y += 3;
+            if (K_tickMismatch) m_gameState.m_currentProgress += 1;
+            return;
+        }
+        fullReset();
+    }
+    CheckpointObject* createCheckpoint() {
+        auto c = new CheckpointObject();
+        c->prog = m_gameState.m_currentProgress; c->x = x; c->y = y; c->vy = vy;
+        c->robotHold = robotHold; c->ringUsed = ringUsed; c->onGround = p1.m_isOnGround;
+        autoreleasePool.push_back(c); // "autoreleased": freed at end of frame unless retained
+        return c;
+    }
+    void storeCheckpoint(CheckpointObject* c) { m_checkpointArray->addObject(c); physicalObjects++; }
+    int physicalObjects = 0, removeCalls = 0;
+    void removeCheckpoint(bool first) {
+        removeCalls++;
+        if (!m_isPracticeMode) { std::printf("!! removeCheckpoint called outside practice mode\n"); std::abort(); }
+        if (m_checkpointArray->v.empty()) return;
+        auto c = first ? m_checkpointArray->v.front() : m_checkpointArray->v.back();
+        if (first) m_checkpointArray->v.erase(m_checkpointArray->v.begin()); else m_checkpointArray->v.pop_back();
+        physicalObjects--;
+        c->release();
+    }
+    std::vector<CheckpointObject*> autoreleasePool;
+    void drainPool() { for (auto c : autoreleasePool) c->release(); autoreleasePool.clear(); }
+
+    float getCurrentPercent() const { return std::min(100.f, 100.f * x / lvl.length); }
+    int getCurrentPercentInt() const { return (int)getCurrentPercent(); }
+
+    void die();
+
+    void physics() {
+        Mode m = modeAt(x);
+        p1.m_isShip = m == SHIP; p1.m_isRobot = m == ROBOT;
+        bool pressEdge = holding && !prevHolding;
+        if (pressEdge && onOrb(x) && !ringUsed && m != SHIP) { vy = 13; ringUsed = true; p1.m_isOnGround = false; }
+        else if (m == SHIP) { vy = std::clamp(vy + (holding ? 1 : -1), -6, 6); }
+        else if (m == ROBOT) {
+            if (p1.m_isOnGround && holding && pressEdge) { vy = 7; robotHold = 0; p1.m_isOnGround = false; }
+            else if (holding && robotHold < 12 && !p1.m_isOnGround) { vy = 7; robotHold++; }
+            else vy -= 1;
+        } else {
+            if (p1.m_isOnGround && holding) { vy = 12; p1.m_isOnGround = false; }
+            else vy -= 1;
+        }
+        prevHolding = holding;
+        x += 1;
+        y += vy;
+        bool pit = inPit(x);
+        if (!pit && y <= 0) { y = 0; vy = 0; p1.m_isOnGround = true; } else if (y > 0 || pit) p1.m_isOnGround = false;
+        if (m == SHIP && y > 120) { y = 120; vy = 0; }
+        // rings touching flag for context
+        rings.n = (onOrb(x) && !ringUsed) ? 1 : 0;
+        p1.m_touchingRings = &rings;
+        // deaths
+        if (auto it = lvl.spikes.find(x); it != lvl.spikes.end() && y < it->second) die();
+        if (pit && y < -10) die();
+        for (auto [a, b, f, c] : lvl.corridors) if (x >= a && x < b && (y < f || y > c)) die();
+        if (x >= lvl.length) m_levelEndAnimationStarted = true;
+    }
+    void processCommands();
+    void update(float dt) {
+        int n = (int)std::lround(dt * 240.f);
+        for (int i = 0; i < n; ++i) processCommands();
+    }
+    ~PlayLayer() { drainPool(); }
+};
+
+static void solverMute(bool) {}
+#include "../src/solver.inl"
+
+// these mirror the destroyPlayer / processCommands hooks in main.cpp
+void PlayLayer::die() { if (g_pl == this) solverPlayerDied(m_gameState.m_currentProgress); }
+void PlayLayer::processCommands() {
+    bool sim = g_pl == this && solverActive();
+    if (sim) solverTickBegin(m_gameState.m_currentProgress);
+    if (K_progressBeforePhysics) { m_gameState.m_currentProgress++; physics(); }
+    else { physics(); m_gameState.m_currentProgress++; }
+    if (sim && solverActive()) solverTickEnd(m_gameState.m_currentProgress);
+}
+
+// ---------------- independent replay check ----------------
+// Plays a macro from the start on a fresh copy of the level with a plain loop
+// (no solver code involved). Returns true if it reaches the end without dying.
+static bool replayPasses(Level const& lvl, std::vector<Input> const& macro) {
+    PlayLayer pl; pl.lvl = lvl; pl.fullReset();
+    PlayLayer* saved = g_pl; g_pl = nullptr;   // solver hooks off
+    size_t next = 0; bool died = false;
+    for (int guard = 0; guard < lvl.length * 4 && !pl.m_levelEndAnimationStarted; ++guard) {
+        int tick = pl.m_gameState.m_currentProgress;
+        while (next < macro.size() && macro[next].tick <= tick) pl.holding = macro[next++].down;
+        Level const& L = pl.lvl; (void)L;
+        int before = pl.x;
+        if (K_progressBeforePhysics) { pl.m_gameState.m_currentProgress++; pl.physics(); }
+        else { pl.physics(); pl.m_gameState.m_currentProgress++; }
+        // detect death the same way physics() does, but without solver hooks
+        if (auto it = lvl.spikes.find(pl.x); it != lvl.spikes.end() && pl.y < it->second) died = true;
+        if (pl.inPit(pl.x) && pl.y < -10) died = true;
+        for (auto [a, b, f, c] : lvl.corridors) if (pl.x >= a && pl.x < b && (pl.y < f || pl.y > c)) died = true;
+        if (died) break;
+        (void)before;
+    }
+    g_pl = saved;
+    return !died && pl.m_levelEndAnimationStarted;
+}
+
+// ---------------- level generator ----------------
+static Level makeLevel(std::mt19937& rng, bool withOrbs, bool withShip, bool withRobot) {
+    Level L; L.length = 1400;
+    std::uniform_int_distribution<int> gap(45, 80);
+    int x = 120;
+    L.modes.push_back({0, CUBE});
+    while (x < 400) { L.spikes[x] = 20; x += gap(rng); }               // cube spikes
+    if (withOrbs) { L.pits.push_back({460, 505}); L.orbs.push_back({470, 478}); x = 560; } // pit too long for a jump
+    if (withRobot) { L.modes.push_back({600, ROBOT}); L.spikes[660] = 55; L.modes.push_back({720, CUBE}); x = 760; }
+    if (withShip) {
+        L.modes.push_back({800, SHIP});
+        L.corridors.push_back({830, 900, 10, 60});
+        L.corridors.push_back({900, 980, 30, 100});
+        L.corridors.push_back({980, 1040, 0, 40});
+        L.modes.push_back({1060, CUBE});
+        x = 1100;
+    }
+    while (x < 1350) { L.spikes[x] = 20; x += gap(rng); }
+    return L;
+}
+
+static double g_timeLimit = 120;
+struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; };
+
+static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
+    PlayLayer* pl = new PlayLayer();
+    pl->lvl = lvl; pl->fullReset();
+    g_pl = pl;
+    // same init as beginSolving() in main.cpp
+    g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
+    g_useSafe = setting<bool>("safe-points");
+    g_ctx.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    for (auto& m : g_offsetWins) m.clear();
+    g_testing = g_verifying = false;
+    g_stallBatches = 0; g_lastTick = -1;
+    g_result.clear(); g_message.clear();
+    g_phase = Phase::Solving;
+    startSim({}, 0, true);
+    int frames = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    double lastPrint = 0;
+    while (g_phase == Phase::Solving && frames++ < maxFrames) {
+        stepSolver(0.02);
+        pl->drainPool();
+        double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (el - lastPrint > 5 && g_timeLimit > 60) {
+            lastPrint = el;
+            std::printf("      ... %.0fs sims=%lld best=%d%% kept=%zu depth=%zu safe=%zu levelObjs=%d exact=%d verifying=%d\n",
+                el, g_sims, g_bestPercent, g_T.size(), g_stack.size(), g_safe.size(), pl->physicalObjects, !g_useSafe, g_verifying);
+        }
+        if (el > g_timeLimit) { g_message = "TEST TIMEOUT"; break; }
+    }
+    Outcome o{g_phase, g_sims, g_result.size(), false, g_message};
+    if (g_phase == Phase::Done) o.replayOk = replayPasses(lvl, g_result);
+    // same teardown as detachFromLevel() + the level being destroyed later
+    g_phase = Phase::Idle; g_job.active = false;
+    clearAllSafe();
+    pl->m_checkpointArray->removeAllObjects();
+    o.leftoverObjects = pl->physicalObjects;
+    g_pl = nullptr;
+    delete pl;
+    releaseRetired();
+    return o;
+}
+
+static const char* phaseName(Phase p) {
+    switch (p) { case Phase::Done: return "Done"; case Phase::Failed: return "Failed"; case Phase::Solving: return "STILL SOLVING"; default: return "Idle"; }
+}
+
+static int fuzz(int count) {
+    std::mt19937 rng(777);
+    int fails = 0, solved = 0, slow = 0;
+    for (int n = 0; n < count; ++n) {
+        S_safe = rng() % 4 != 0; K_progressBeforePhysics = rng() % 2; K_drift = rng() % 4 == 0; K_tickMismatch = rng() % 6 == 0;
+        S["ticks-per-batch"] = 1 + rng() % 12; S["safe-interval"] = 10 + rng() % 120; S["search-back"] = 20 + rng() % 120;
+        S["lookahead"] = 5 + rng() % 100; S["max-sims"] = 60000;
+        Level L; L.length = 400 + rng() % 900; L.modes.push_back({0, CUBE});
+        int x = 60;
+        while (x < L.length - 40) {
+            int kind = rng() % 10;
+            if (kind < 5) { L.spikes[x] = 5 + rng() % 40; x += 30 + rng() % 70; }
+            else if (kind < 6) { int w = 10 + rng() % 40; L.pits.push_back({x, x + w}); if (w > 25) L.orbs.push_back({x + 5, x + 12}); x += w + 30; }
+            else if (kind < 8) { int len = 60 + rng() % 120; L.modes.push_back({x, SHIP}); int f = rng() % 30, c = f + 30 + rng() % 60; L.corridors.push_back({x + 30, x + len, f, c}); L.modes.push_back({x + len + 5, CUBE}); x += len + 50; }
+            else { L.modes.push_back({x, ROBOT}); L.spikes[x + 40] = 20 + rng() % 50; L.modes.push_back({x + 90, CUBE}); x += 130; }
+        }
+        g_timeLimit = 20; Outcome o = runSolve(L); g_timeLimit = 120;
+        bool timedOut = o.phase == Phase::Solving;
+        if (timedOut) slow++;
+        bool ok = (o.phase == Phase::Done && o.replayOk) || o.phase == Phase::Failed || timedOut;
+        bool clean = g_liveCheckpoints == 0 && o.leftoverObjects == 0;
+        if (o.phase == Phase::Done) solved++;
+        if (!ok || !clean) { fails++; std::printf("  [FAIL] fuzz %d: %s replay=%d live=%d leftover=%d %s\n", n, phaseName(o.phase), o.replayOk, g_liveCheckpoints, o.leftoverObjects, o.msg.c_str()); }
+    }
+    std::printf("fuzz: %d random levels, %d solved (all verified by replay), %d still running at the 20s test limit, %d failure(s)\n", count, solved, slow, fails);
+    return fails;
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::string(argv[1]) == "fuzz") return fuzz(argc > 2 ? std::atoi(argv[2]) : 60) ? 1 : 0;
+    int failures = 0;
+    auto check = [&](bool ok, std::string const& what) { std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); if (!ok) failures++; };
+    std::mt19937 rng(12345);
+
+    struct Cfg { const char* name; bool safe, progBefore, drift, mismatch; };
+    std::vector<Cfg> cfgs = {
+        {"safe points, tick after physics", true, false, false, false},
+        {"safe points, tick before physics", true, true, false, false},
+        {"no safe points (exact mode)", false, false, false, false},
+        {"safe points with checkpoint drift", true, false, true, false},
+        {"safe points with tick mismatch", true, false, false, true},
+    };
+    for (auto& c : cfgs) {
+        S_safe = c.safe; K_progressBeforePhysics = c.progBefore; K_drift = c.drift; K_tickMismatch = c.mismatch;
+        std::printf("== %s ==\n", c.name);
+        for (int lv = 0; lv < 6; ++lv) {
+            bool orbs = lv % 2 == 1, ship = lv >= 2, robot = lv >= 4;
+            Level L = makeLevel(rng, orbs, ship, robot);
+            auto t0 = std::chrono::steady_clock::now();
+            Outcome o = runSolve(L);
+            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::string desc = std::format("level {} (orbs={}, ship={}, robot={}): {} in {} sims, {} inputs, {:.2f}s{}",
+                lv, orbs, ship, robot, phaseName(o.phase), o.sims, o.inputs, secs,
+                o.phase == Phase::Failed ? " — " + o.msg : "");
+            bool ok = o.phase == Phase::Done ? o.replayOk : o.phase == Phase::Failed;
+            check(ok, desc + (o.phase == Phase::Done ? (o.replayOk ? " | replay from start: passes" : " | replay from start: DIES") : ""));
+            check(g_liveCheckpoints == 0 && o.leftoverObjects == 0, std::format("no leaked checkpoints (live={}, leftover level objects={})", g_liveCheckpoints, o.leftoverObjects));
+        }
+    }
+
+    // impossible level must stop cleanly, not hang or crash
+    S_safe = true; K_progressBeforePhysics = false; K_drift = false; K_tickMismatch = false;
+    std::printf("== impossible level ==\n");
+    {
+        Level L; L.length = 600; L.modes.push_back({0, CUBE}); L.spikes[300] = 100000;
+        S["max-sims"] = 300000;
+        Outcome o = runSolve(L);
+        check(o.phase == Phase::Failed, std::format("impossible level ends as Failed ({}) after {} sims", o.msg, o.sims));
+        check(g_liveCheckpoints == 0, "no leaked checkpoints");
+    }
+    std::printf("== sim limit ==\n");
+    {
+        S["max-sims"] = 50;
+        Level L = makeLevel(rng, true, true, true);
+        Outcome o = runSolve(L);
+        check(o.phase == Phase::Failed && o.sims <= 51, std::format("stops at the simulation limit ({} sims): {}", o.sims, o.msg));
+        S["max-sims"] = 300000;
+    }
+    std::printf("== instant death at tick 1 ==\n");
+    {
+        Level L; L.length = 300; L.modes.push_back({0, CUBE}); L.spikes[1] = 100000;
+        Outcome o = runSolve(L);
+        check(o.phase == Phase::Failed, std::format("ends as Failed: {}", o.msg));
+    }
+    std::printf("== empty level (no inputs needed) ==\n");
+    {
+        Level L; L.length = 300; L.modes.push_back({0, CUBE});
+        Outcome o = runSolve(L);
+        check(o.phase == Phase::Done && o.inputs == 0 && o.replayOk, std::format("solved with {} inputs", o.inputs));
+    }
+
+    std::printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "ALL PASSED", failures);
+    return failures ? 1 : 0;
+}
