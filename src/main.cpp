@@ -199,6 +199,9 @@ static std::vector<Input> g_pendingMacro;
 static std::string g_pendingNote;
 static Ref<CCLabelBMFont> g_playLabel = nullptr;
 
+static void showPlaybackEnd();
+static bool g_playEndShown = false;
+
 static void updatePlayLabel() {
     if (!g_play || !g_playLabel) return;
     std::string txt;
@@ -207,15 +210,21 @@ static void updatePlayLabel() {
             txt = fmt::format("Macro playback  |  input {}/{}  |  {}%", g_playNext, g_playMacro.size(), g_play->getCurrentPercentInt());
             break;
         case PlayState::Died:
-            txt = fmt::format("Macro died at {}%  -  Esc: pause menu (restart / exit)", g_playEndPercent);
+            txt = fmt::format("Macro died at {}%", g_playEndPercent);
             break;
         case PlayState::Finished:
-            txt = "Macro finished the level!  -  Esc: pause menu (restart / exit)";
+            txt = "Macro finished the level!";
             break;
     }
     g_playLabel->setString(txt.c_str());
     g_playLabel->setColor(g_playState == PlayState::Died ? ccColor3B{255, 90, 90}
                         : g_playState == PlayState::Finished ? ccColor3B{90, 255, 120} : ccColor3B{255, 255, 255});
+    // GD ignores the pause key during its end-of-level animation, so give the
+    // player its own Replay / Exit window whenever playback stops
+    if (g_playState != PlayState::Running && !g_playEndShown) {
+        g_playEndShown = true;
+        queueInMainThread([] { showPlaybackEnd(); });   // next frame, outside GD's death/finish handling
+    }
 }
 
 static void startPlayback(PlayLayer* pl, std::vector<Input> macro) {
@@ -223,6 +232,7 @@ static void startPlayback(PlayLayer* pl, std::vector<Input> macro) {
     g_playMacro = std::move(macro);
     g_playNext = 0;
     g_playState = PlayState::Running;
+    g_playEndShown = false;
     pl->setVisible(true);
     mute(false);
     if (auto scene = pl->getParent()) {
@@ -360,9 +370,10 @@ class $modify(ASPlayLayer, PlayLayer) {
 
     void resetLevel() {
         PlayLayer::resetLevel();
-        if (g_play == this) {          // restart from the pause menu: play the macro again
+        if (g_play == this) {          // restart (pause menu or Replay): play the macro again
             g_playNext = 0;
             g_playState = PlayState::Running;
+            g_playEndShown = false;
             updatePlayLabel();
         }
     }
@@ -580,6 +591,59 @@ public:
         if (!m_handedOff) endSolve();   // leave the level and go back to the level page
     }
 };
+
+// Shown when a macro playback finishes or dies: Replay or Exit (Esc = Exit)
+class PlaybackEndPopup : public Popup {
+    bool m_replaying = false;
+    bool initEnd() {
+        if (!Popup::init(260.f, 140.f)) return false;
+        this->setTitle(g_playState == PlayState::Finished ? "Macro finished!" : "Macro died");
+        auto size = m_mainLayer->getContentSize();
+        auto info = CCLabelBMFont::create(g_playState == PlayState::Finished
+            ? "It completed the level (nothing was recorded)."
+            : fmt::format("It died at {}%.", g_playEndPercent).c_str(), "chatFont.fnt");
+        info->setScale(0.75f);
+        info->setPosition({size.width / 2, size.height / 2 + 6});
+        m_mainLayer->addChild(info);
+        auto menu = CCMenu::create();
+        menu->setPosition({size.width / 2, 28});
+        auto replay = CCMenuItemSpriteExtra::create(ButtonSprite::create("Replay", "goldFont.fnt", "GJ_button_01.png", 0.7f), this, menu_selector(PlaybackEndPopup::onReplay));
+        replay->setPosition({-55.f, 0});
+        auto exit = CCMenuItemSpriteExtra::create(ButtonSprite::create("Exit", "goldFont.fnt", "GJ_button_06.png", 0.7f), this, menu_selector(PlaybackEndPopup::onExitLevel));
+        exit->setPosition({55.f, 0});
+        menu->addChild(replay);
+        menu->addChild(exit);
+        m_mainLayer->addChild(menu);
+        return true;
+    }
+    void onReplay(CCObject*) {
+        m_replaying = true;
+        Ref<PlaybackEndPopup> self = this;
+        Popup::onClose(nullptr);
+        if (auto pl = g_play) pl->resetLevelFromStart();   // like the pause menu's full restart
+    }
+    void onExitLevel(CCObject* s) { onClose(s); }
+public:
+    static PlaybackEndPopup* create() {
+        auto r = new PlaybackEndPopup();
+        if (r->initEnd()) { r->autorelease(); return r; }
+        delete r; return nullptr;
+    }
+    // closing any other way (Exit, Esc, the X) leaves the level
+    void onClose(CCObject* s) override {
+        Ref<PlaybackEndPopup> self = this;
+        Popup::onClose(s);
+        if (!m_replaying) if (auto pl = g_play) pl->onQuit();
+    }
+};
+
+static void showPlaybackEnd() {
+    if (!g_play || g_playState == PlayState::Running) return;
+    if (auto p = PlaybackEndPopup::create()) {
+        if (auto scene = g_play->getParent()) p->m_scene = scene;
+        p->show();
+    }
+}
 
 static void showSolverPopup(CCNode* scene) {
     if (auto p = SolverPopup::create()) {
