@@ -165,6 +165,7 @@ static void beginSolving() {
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
+    g_bestInputs.clear(); g_watchMode = false;
     g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
@@ -201,7 +202,20 @@ static std::string g_pendingNote;
 static Ref<CCLabelBMFont> g_playLabel = nullptr;
 
 static void showPlaybackEnd();
+// "Watch best so far": solving pauses, the best attempt plays on the level,
+// then the solver picks up exactly where it was.
+static bool g_watchMode = false;
+static std::vector<Input> g_watchResumeInputs;
+static bool g_watchResumeTesting = false;
+static Ref<CCNode> g_solverPopupRef = nullptr;
+static void endWatch();
 static bool g_playEndShown = false;
+
+class WatchTimer : public CCObject {
+public:
+    static WatchTimer* get() { static WatchTimer t; return &t; }
+    void fire(float) { CCDirector::get()->getScheduler()->unscheduleSelector(schedule_selector(WatchTimer::fire), this); endWatch(); }
+};
 
 static void updatePlayLabel() {
     if (!g_play || !g_playLabel) return;
@@ -224,7 +238,12 @@ static void updatePlayLabel() {
     // player its own Replay / Exit window whenever playback stops
     if (g_playState != PlayState::Running && !g_playEndShown) {
         g_playEndShown = true;
-        queueInMainThread([] { showPlaybackEnd(); });   // next frame, outside GD's death/finish handling
+        if (g_watchMode) {
+            // let the death/finish be seen for a moment, then back to the solver
+            CCDirector::get()->getScheduler()->scheduleSelector(schedule_selector(WatchTimer::fire), WatchTimer::get(), 1.3f, 0, 1.3f, false);
+        } else {
+            queueInMainThread([] { showPlaybackEnd(); });   // next frame, outside GD's death/finish handling
+        }
     }
 }
 
@@ -400,6 +419,12 @@ class $modify(ASPlayLayer, PlayLayer) {
 
     void onQuit() {
         if (g_play == this) {
+            if (g_watchMode) {
+                g_watchMode = false;
+                CCDirector::get()->getScheduler()->unscheduleSelector(schedule_selector(WatchTimer::fire), WatchTimer::get());
+                g_phase = Phase::Idle; g_job.active = false; g_solverPopupRef = nullptr;
+                mute(false);
+            }
             stopPlayback();
             g_exitingLayer = this;   // frozen and harmless while GD transitions out
             PlayLayer::onQuit();
@@ -458,6 +483,7 @@ protected:
     CCLabelBMFont* m_diag = nullptr;
     CCLayerColor* m_barFill = nullptr;
     CCMenu* m_exportMenu = nullptr;
+    CCMenu* m_watchMenu = nullptr;
     float m_barWidth = 300.f;
     bool initSolver() {
         if (!Popup::init(360.f, 220.f)) return false;
@@ -510,11 +536,39 @@ protected:
         m_exportMenu->addChild(playBtn);
         m_mainLayer->addChild(m_exportMenu);
 
+        m_watchMenu = CCMenu::create();
+        m_watchMenu->setPosition({size.width / 2, 36});
+        auto watchBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Watch Best So Far", "goldFont.fnt", "GJ_button_02.png", 0.6f), this, menu_selector(SolverPopup::onWatchBest));
+        m_watchMenu->addChild(watchBtn);
+        m_mainLayer->addChild(m_watchMenu);
+
         this->scheduleUpdate();
         return true;
     }
 
     bool m_handedOff = false;   // the level was handed to the macro player
+
+    // Pause solving, play the best attempt so far, then come back here.
+    void onWatchBest(CCObject*) {
+        auto pl = g_pl;
+        if (!pl || g_phase != Phase::Solving || g_watchMode) return;
+        g_watchResumeInputs = g_job.inputs;      // the attempt in progress is re-run afterwards
+        g_watchResumeTesting = g_testing;
+        g_job.active = false;
+        clearAllSafe();                           // checkpoints are rebuilt when solving resumes
+        if (pl->m_isPracticeMode) pl->togglePracticeMode(false);
+        g_pl = nullptr;                           // solver paused
+        g_watchMode = true;
+        g_solverPopupRef = this;
+        this->setVisible(false);
+        startPlayback(pl, g_bestInputs);
+    }
+
+    void keyBackClicked() override {
+        if (g_watchMode) { endWatch(); return; }   // Esc while watching: back to the solver
+        Popup::keyBackClicked();
+    }
 
     // Watch the solved macro on this level (the level is already loaded)
     void onPlayMacro(CCObject*) {
@@ -574,6 +628,7 @@ protected:
             default: break;
         }
         m_barFill->setContentSize({m_barWidth * std::clamp(g_bestPercent, 0, 100) / 100.f, 14});
+        if (m_watchMenu) m_watchMenu->setVisible(g_phase == Phase::Solving && !g_bestInputs.empty());
         if (g_phase == Phase::Done || g_phase == Phase::Failed) mute(false);
     }
 
@@ -644,6 +699,21 @@ static void showPlaybackEnd() {
         if (auto scene = g_play->getParent()) p->m_scene = scene;
         p->show();
     }
+}
+
+static void endWatch() {
+    if (!g_watchMode) return;
+    CCDirector::get()->getScheduler()->unscheduleSelector(schedule_selector(WatchTimer::fire), WatchTimer::get());
+    auto pl = g_play;
+    g_watchMode = false;
+    stopPlayback();
+    if (!pl) return;
+    pl->setVisible(false);
+    mute(true);
+    g_pl = pl;                                    // solver takes the level back
+    if (g_solverPopupRef) { g_solverPopupRef->setVisible(true); g_solverPopupRef = nullptr; }
+    g_testing = g_watchResumeTesting;
+    startSim(g_watchResumeInputs, 0, true);       // re-run the attempt that was interrupted
 }
 
 static void showSolverPopup(CCNode* scene) {

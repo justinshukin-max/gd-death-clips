@@ -89,6 +89,7 @@ static int g_cutoff = 0;          // current dead-end cut-off (0 = none)
 static bool g_cutoffHit = false;  // did the cut-off skip anything this pass?
 static int g_passes = 0;
 static long long g_checkpointsMade = 0;
+static std::vector<Input> g_bestInputs;   // the attempt that got furthest so far
 static long long g_frames = 0, g_reSims = 0, g_pops = 0, g_scanToStrong = 0, g_strongEvents = 0, g_scanNoStrong = 0, g_fallbackTries = 0;
 struct LastSim { uint64_t hash = 0; bool valid = false; int deathTick = 0; bool won = false; };
 static LastSim g_lastSim;
@@ -547,7 +548,7 @@ static void stepSolver(double budgetSec) {
         g_job.active = false;
         g_lastSim = LastSim{hashInputs(g_job.inputs), !g_verifying, g_job.dead ? g_job.deathTick : tick, g_job.won};
         int reached = g_job.dead ? g_job.deathTick : tick;
-        if (reached > g_bestTick) { g_bestTick = reached; g_bestPercent = g_pl->getCurrentPercentInt(); }
+        if (reached > g_bestTick) { g_bestTick = reached; g_bestPercent = g_pl->getCurrentPercentInt(); g_bestInputs = g_job.inputs; }
         onSimDone();
     }
 }
