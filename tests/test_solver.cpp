@@ -25,7 +25,7 @@ namespace fmt { using std::format; }
 // ---------------- settings ----------------
 static std::map<std::string, int64_t> S = {
     {"search-back", 90}, {"lookahead", 60}, {"safe-interval", 60},
-    {"ticks-per-batch", 8}, {"max-sims", 300000}, {"frame-budget", 25},
+    {"ticks-per-batch", 8}, {"max-sims", 300000}, {"frame-budget", 25}, {"choices", 1}, {"repair-depth", 4},
 };
 static bool S_safe = true;
 template <class T> static T setting(char const* k) {
@@ -318,9 +318,69 @@ static const char* phaseName(Phase p) {
     switch (p) { case Phase::Done: return "Done"; case Phase::Failed: return "Failed"; case Phase::Solving: return "STILL SOLVING"; default: return "Idle"; }
 }
 
+
+// Levels that are solvable by construction: play a random macro on an empty
+// level, record the path, then place tight obstacles right around that path.
+static bool makeConstructed(std::mt19937& rng, int tight, Level& out, std::vector<Input>& macro) {
+    Level L; L.length = 1100;
+    L.modes = {{0, CUBE}, {450, SHIP}, {750, CUBE}};
+    macro.clear();
+    int t = 40 + rng() % 30;
+    while (t < 420) { macro.push_back({t, true}); macro.push_back({t + 1, false}); t += 28 + rng() % 40; }
+    t = 452;
+    bool down = false;
+    while (t < 745) { down = !down; macro.push_back({t, down}); t += 4 + rng() % 18; }
+    if (down) macro.push_back({t, false});
+    t = 770 + rng() % 20;
+    while (t < 1060) { macro.push_back({t, true}); macro.push_back({t + 1, false}); t += 28 + rng() % 40; }
+    // record the path
+    PlayLayer pl; pl.lvl = L; pl.fullReset();
+    PlayLayer* saved = g_pl; g_pl = nullptr;
+    std::vector<int> ys(L.length + 2, 0);
+    size_t next = 0;
+    while (!pl.m_levelEndAnimationStarted && pl.x <= L.length) {
+        int tick = pl.m_gameState.m_currentProgress;
+        while (next < macro.size() && macro[next].tick <= tick) pl.holding = macro[next++].down;
+        pl.physics(); pl.m_gameState.m_currentProgress++;
+        if (pl.x >= 0 && pl.x < (int)ys.size()) ys[pl.x] = pl.y;
+    }
+    g_pl = saved;
+    // obstacles hugging the path
+    for (int x = 60; x < 440; ++x)
+        if (ys[x] > 30 && rng() % 6 == 0) L.spikes[x] = ys[x] - (1 + rng() % tight);
+    for (int x = 470; x < 740; x += 15) {
+        int lo = INT_MAX, hi = INT_MIN;
+        for (int k = x; k < x + 15; ++k) { lo = std::min(lo, ys[k]); hi = std::max(hi, ys[k]); }
+        L.corridors.push_back({x, x + 15, lo - tight, hi + tight});
+    }
+    for (int x = 790; x < 1080; ++x)
+        if (ys[x] > 30 && rng() % 6 == 0) L.spikes[x] = ys[x] - (1 + rng() % tight);
+    out = L;
+    return replayPasses(L, macro);
+}
+
+static int hard(int count, int tight) {
+    std::mt19937 rng(4242 + tight);
+    int solved = 0, built = 0; long long sims = 0;
+    S_safe = true; K_progressBeforePhysics = false; K_drift = false; K_tickMismatch = false; K_foreign = false;
+    S["max-sims"] = 60000;
+    for (int n = 0; n < count; ++n) {
+        Level L; std::vector<Input> m;
+        if (!makeConstructed(rng, tight, L, m)) continue;
+        built++;
+        g_timeLimit = 30; Outcome o = runSolve(L); g_timeLimit = 120;
+        if (o.phase == Phase::Done) {
+            if (!o.replayOk) { std::printf("  [FAIL] hard %d: false solve\n", n); return -1; }
+            solved++; sims += o.sims;
+        }
+    }
+    std::printf("hard(tight=%d): %d solvable-by-construction levels, %d solved, avg %lld sims per solve\n", tight, built, solved, solved ? sims / solved : 0);
+    return solved;
+}
+
 static int fuzz(int count) {
     std::mt19937 rng(777);
-    int fails = 0, solved = 0, slow = 0;
+    int fails = 0, solved = 0, slow = 0; long long solvedSims = 0;
     for (int n = 0; n < count; ++n) {
         S_safe = rng() % 4 != 0; K_progressBeforePhysics = rng() % 2; K_drift = rng() % 4 == 0; K_tickMismatch = rng() % 6 == 0;
         S["ticks-per-batch"] = 1 + rng() % 12; S["safe-interval"] = 10 + rng() % 120; S["search-back"] = 20 + rng() % 120;
@@ -339,15 +399,16 @@ static int fuzz(int count) {
         if (timedOut) slow++;
         bool ok = (o.phase == Phase::Done && o.replayOk) || o.phase == Phase::Failed || timedOut;
         bool clean = g_liveCheckpoints == 0 && o.leftoverObjects == 0;
-        if (o.phase == Phase::Done) solved++;
+        if (o.phase == Phase::Done) { solved++; solvedSims += o.sims; }
         if (!ok || !clean) { fails++; std::printf("  [FAIL] fuzz %d: %s replay=%d live=%d leftover=%d %s\n", n, phaseName(o.phase), o.replayOk, g_liveCheckpoints, o.leftoverObjects, o.msg.c_str()); }
     }
-    std::printf("fuzz: %d random levels, %d solved (all verified by replay), %d still running at the 20s test limit, %d failure(s)\n", count, solved, slow, fails);
+    std::printf("fuzz: %d random levels, %d solved (all verified by replay), avg %lld sims per solve, %d still running at the 20s test limit, %d failure(s)\n", count, solved, solved ? solvedSims / solved : 0, slow, fails);
     return fails;
 }
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::string(argv[1]) == "hard") { int c = argc > 2 ? std::atoi(argv[2]) : 40; int r1 = hard(c, 6), r2 = hard(c, 3); return (r1 < 0 || r2 < 0) ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "fuzz") return fuzz(argc > 2 ? std::atoi(argv[2]) : 60) ? 1 : 0;
     int failures = 0;
     auto check = [&](bool ok, std::string const& what) { std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); if (!ok) failures++; };

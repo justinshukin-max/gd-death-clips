@@ -21,6 +21,8 @@ static std::string levelName() { return g_name; }
 static int levelID() { return 128; }
 
 #include "../src/export.inl"
+#include "../src/import.inl"
+#include <random>
 
 static void writeFile(const char* path, std::string const& s) { std::ofstream(path, std::ios::binary) << s; }
 static void writeFile(const char* path, std::vector<uint8_t> const& b) {
@@ -28,6 +30,7 @@ static void writeFile(const char* path, std::vector<uint8_t> const& b) {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dir = argc > 1 ? argv[1] : ".";
     int fails = 0;
     // build a macro with >65535 inputs too, to hit the large-array msgpack path
@@ -53,5 +56,55 @@ int main(int argc, char** argv) {
         std::printf("[%s] .gdr2 (%d inputs) round-trips through libGDR importData\n", ok ? "PASS" : "FAIL", n);
         if (!ok) fails++;
     }
+    // ---- importer: round-trips, conversions, and hostile files ----
+    g_result.clear();
+    for (int i = 0; i < 500; ++i) g_result.push_back({i * 5 + 2, i % 2 == 0});
+    auto same = [&](macroimport::Result const& r) {
+        if (!r.error.empty() || r.inputs.size() != g_result.size()) return false;
+        for (size_t i = 0; i < r.inputs.size(); ++i) if (r.inputs[i].tick != g_result[i].tick || r.inputs[i].down != g_result[i].down) return false;
+        return true;
+    };
+    auto bytes = [](std::string const& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    auto j = bytes(exportJson()); auto g1 = exportGdr1(); auto g2 = *exportGdr2();
+    auto chk = [&](bool ok, const char* what) { std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what); if (!ok) fails++; };
+    chk(same(macroimport::importMacro(j)), "import reads back our .json exactly");
+    chk(same(macroimport::importMacro(g1)), "import reads back our .gdr exactly");
+    chk(same(macroimport::importMacro(g2)), "import reads back our .gdr2 exactly");
+    {
+        auto r = macroimport::importMacro(bytes(R"({"framerate":60,"inputs":[{"frame":10,"btn":1,"2p":false,"down":true},{"frame":11,"btn":1,"2p":false,"down":false},{"frame":12,"btn":1,"2p":true,"down":true},{"frame":13,"btn":2,"2p":false,"down":true}]})"));
+        chk(r.error.empty() && r.inputs.size() == 2 && r.inputs[0].tick == 40 && r.inputs[1].tick == 44 && !r.note.empty(),
+            "60 FPS macro converted to 240 TPS; player-2 and left/right inputs skipped with a note");
+    }
+    {
+        auto r = macroimport::importMacro(bytes(R"({"inputs":[{"frame":5,"down":true},{"frame":6,"down":true},{"frame":9,"down":false}]})"));
+        chk(r.error.empty() && r.inputs.size() == 2, "repeated presses collapsed to strict press/release");
+    }
+    chk(!macroimport::importMacro(bytes("{\"nope\":1}")).error.empty(), "file without inputs gives an error, not a crash");
+    chk(!macroimport::importMacro(bytes("")).error.empty(), "empty file gives an error");
+    // hostile: every truncation of each format + random garbage must never crash (ASan/UBSan)
+    int handled = 0;
+    bool skipGdr2 = std::getenv("SKIP_GDR2_HOSTILE") != nullptr;   // ASan aborts instead of throwing bad_alloc
+    for (auto* src : {&j, &g1, &g2}) {
+        if (skipGdr2 && src == &g2) continue;
+        for (size_t cut = 0; cut < src->size(); cut += std::max<size_t>(1, src->size() / 400)) {
+            std::vector<uint8_t> part(src->begin(), src->begin() + cut);
+            auto r = macroimport::importMacro(part); (void)r; handled++;
+        }
+    }
+    std::mt19937 rng(9);
+    for (int n = 0; n < 3000; ++n) {
+        std::vector<uint8_t> junk(rng() % 300);
+        for (auto& c : junk) c = (uint8_t)rng();
+        if (n % 3 == 0 && !junk.empty()) junk[0] = '{';
+        if (n % 3 == 1 && junk.size() > 3 && !skipGdr2) { junk[0] = 'G'; junk[1] = 'D'; junk[2] = 'R'; }
+        if (skipGdr2 && junk.size() >= 3 && junk[0] == 'G' && junk[1] == 'D' && junk[2] == 'R') junk[0] = 'X';
+        if (std::getenv("TRACEJUNK")) std::printf("junk %d kind %d size %zu\n", n, n % 3, junk.size());
+        auto r = macroimport::importMacro(junk); (void)r; handled++;
+        // also flip random bytes inside valid files
+        auto mutated = (n % 2) ? g1 : j;
+        for (int f = 0; f < 4; ++f) mutated[rng() % mutated.size()] = (uint8_t)rng();
+        auto r2 = macroimport::importMacro(mutated); (void)r2; handled++;
+    }
+    chk(true, fmt::format("{} truncated / corrupted / random files handled without crashing", handled).c_str());
     return fails ? 1 : 0;
 }

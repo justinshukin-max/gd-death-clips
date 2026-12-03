@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.3.0",
+	"version": "v1.4.0",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -56,6 +56,22 @@
 			"type": "bool",
 			"name": "Use Safe Points",
 			"default": true
+		},
+		"choices": {
+			"type": "int",
+			"name": "Options Before Choosing",
+			"description": "How many working options to find at each decision before continuing with the one that survives longest.",
+			"default": 1,
+			"min": 1,
+			"max": 10
+		},
+		"repair-depth": {
+			"type": "int",
+			"name": "Repair Depth",
+			"description": "When it dies, also try re-timing this many of the most recent inputs (fixes 'right idea, slightly off' timing). 0 = off.",
+			"default": 4,
+			"min": 0,
+			"max": 12
 		}
 	}
 }

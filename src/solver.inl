@@ -42,18 +42,23 @@ struct SimJob {
     uint64_t appliedHash = 1469598103934665603ull;   // fingerprint of inputs[0..next)
 };
 
-struct Candidate { std::vector<Input> add; int cls = 0; int offset = 0; };
+// keep < 0: keep all committed inputs and append `add`.
+// keep >= 0: keep only the first `keep` committed inputs, then `add` (local repair:
+// re-time one of the last few inputs instead of only adding new ones).
+struct Candidate { std::vector<Input> add; int cls = 0; int offset = 0; int keep = -1; };
 
 struct SearchFrame {
     int death;
     std::vector<Candidate> cands;
     size_t idx = 0;                 // scanning position in cands
     size_t committedBefore = 0;
+    std::vector<Input> base;        // committed inputs when this decision was opened
     // candidates that got further than this death but not by the full lookahead:
     // kept so multi-input sequences (jump then orb, ship flying) can be built step by step
     std::vector<std::pair<int, size_t>> partial;   // (death tick reached, cand index)
     bool fallback = false;
     size_t fbIdx = 0;
+    int strongFound = 0;     // working options found so far while scanning
 };
 
 enum class Phase { Idle, Loading, Solving, Done, Failed };
@@ -305,6 +310,24 @@ static std::vector<Candidate> buildCandidates(int death) {
         add(pri * 100000L + dist, t, {{t, true}, {t + 1, false}}, c);           // tap
         add((useful ? 2 : 4) * 100000L + dist, t, {{t, true}}, c);             // hold
     }
+    // Local repair: re-time one of the last few committed inputs (e.g. the ship input
+    // that left the player at the wrong height for the jumps that follow).
+    int repairDepth = (int)setting<int64_t>("repair-depth");
+    int n = (int)g_T.size();
+    for (int j = std::max(0, n - repairDepth); j < n; ++j) {
+        int prevT = j > 0 ? g_T[j - 1].tick : 0;
+        int nextT = j + 1 < n ? g_T[j + 1].tick : death;
+        for (int d : {-1, 1, -2, 2, -3, 3, -5, 5, -8, 8, -12, 12}) {
+            int nt = g_T[j].tick + d;
+            if (nt <= prevT || nt >= nextT) continue;
+            Candidate c;
+            c.keep = j;
+            c.add.push_back({nt, g_T[j].down});
+            for (int k = j + 1; k < n; ++k) c.add.push_back(g_T[k]);
+            c.cls = 4; c.offset = 1000 + (n - j) * 100 + d;
+            scored.push_back({250000L + (n - j) * 1000L + std::abs(d), std::move(c)});
+        }
+    }
     std::stable_sort(scored.begin(), scored.end(), [](auto& a, auto& b) { return a.first < b.first; });
     std::vector<Candidate> out;
     out.reserve(scored.size());
@@ -312,9 +335,16 @@ static std::vector<Candidate> buildCandidates(int death) {
     return out;
 }
 
+static std::vector<Input> candidateInputs(SearchFrame const& f, Candidate const& c) {
+    std::vector<Input> test;
+    if (c.keep < 0) test = f.base;
+    else test.assign(f.base.begin(), f.base.begin() + std::min<size_t>(c.keep, f.base.size()));
+    for (auto& i : c.add) test.push_back(i);
+    return test;
+}
+
 static void startCandidate(SearchFrame& f, size_t ci) {
-    auto test = g_T;
-    for (auto& i : f.cands[ci].add) test.push_back(i);
+    auto test = candidateInputs(f, f.cands[ci]);
     g_testing = true;
     startSim(std::move(test), f.cands[ci].add.front().tick, true);
 }
@@ -322,28 +352,30 @@ static void startCandidate(SearchFrame& f, size_t ci) {
 static void tryNext() {
     while (!g_stack.empty()) {
         auto& f = g_stack.back();
-        g_T.resize(f.committedBefore);
+        g_T = f.base;
         if (!f.fallback) {
             while (f.idx < f.cands.size()) {
-                auto test = g_T;
-                for (auto& i : f.cands[f.idx].add) test.push_back(i);
+                auto test = candidateInputs(f, f.cands[f.idx]);
                 if (g_failed.count(hashInputs(test))) { f.idx++; continue; } // don't repeat known mistakes
                 startCandidate(f, f.idx);
                 return;
             }
-            // nothing got the full lookahead: use the ones that got furthest, best first
-            std::stable_sort(f.partial.begin(), f.partial.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            // scanned everything: rank what's left by how far it got
+            std::stable_sort(f.partial.begin() + f.fbIdx, f.partial.end(), [](auto& a, auto& b) { return a.first > b.first; });
             f.fallback = true;
-            f.fbIdx = 0;
         }
         if (f.fbIdx < f.partial.size()) {
             startCandidate(f, f.partial[f.fbIdx].second);
             return;
         }
+        if (f.idx < f.cands.size()) {     // ranked options used up: keep scanning where we stopped
+            f.fallback = false;
+            f.strongFound = 0;
+            continue;
+        }
         g_stack.pop_back();
         if (g_stack.empty()) break;
-        auto& parent = g_stack.back();
-        if (parent.fallback) parent.fbIdx++; else parent.idx++;
+        g_stack.back().fbIdx++;           // children are always started from the ranked list
     }
     finish(Phase::Failed, fmt::format("No solution found. Best: {}%", g_bestPercent));
 }
@@ -352,6 +384,7 @@ static void pushFrame(int death) {
     SearchFrame f;
     f.death = death;
     f.committedBefore = g_T.size();
+    f.base = g_T;
     f.cands = buildCandidates(death);
     g_stack.push_back(std::move(f));
     tryNext();
@@ -390,19 +423,27 @@ static void onSimDone() {
         auto& cand = f.cands[ci];
         bool improved = g_job.won || g_job.deathTick > f.death;
         bool strong = g_job.won || g_job.deathTick > f.death + look;
-        if (f.fallback ? !improved : !strong) {
-            if (!f.fallback) {
-                if (improved) f.partial.push_back({g_job.deathTick, ci});
-                else g_failed.insert(hashInputs(g_job.inputs));
-                f.idx++;
-            } else {
-                f.fbIdx++;
+        if (!f.fallback) {
+            // Don't commit to the first option that works: collect a few working
+            // options, then continue with the one that survives longest (others
+            // stay ranked as backups). Avoids greedy traps where an early choice
+            // "works" but leaves the player in a bad state for what follows.
+            if (improved) f.partial.push_back({g_job.won ? INT_MAX : g_job.deathTick, ci});
+            else g_failed.insert(hashInputs(g_job.inputs));
+            if (strong) f.strongFound++;
+            f.idx++;
+            int want = (int)setting<int64_t>("choices");
+            if (g_job.won || (strong && f.strongFound >= std::max(1, want))) {
+                // enough working options: rank the untried ones, best first
+                std::stable_sort(f.partial.begin() + f.fbIdx, f.partial.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                f.fallback = true;
             }
             tryNext();
             return;
         }
+        if (!improved) { f.fbIdx++; tryNext(); return; }
         g_offsetWins[cand.cls][cand.offset]++;   // learn what timing worked here
-        for (auto& i : cand.add) g_T.push_back(i);
+        g_T = g_job.inputs;                      // exactly the inputs that just worked
     }
     if (g_job.won) { g_verifying = true; startSim(g_T, 0, false); return; }
     pushFrame(g_job.deathTick);

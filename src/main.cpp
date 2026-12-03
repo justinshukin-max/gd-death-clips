@@ -134,9 +134,11 @@ static void restoreStats() {
 }
 
 // Undo everything prepareSolve() did if the level never actually started
+static bool g_pendingPlay = false;   // "Play Macro" pressed, waiting for the level
 static void cancelPending() {
-    if (!g_pending) return;
+    if (!g_pending && !g_pendingPlay) return;
     g_pending = false;
+    g_pendingPlay = false;
     g_snap.valid = false;
     resumeOtherMods();
 }
@@ -184,12 +186,76 @@ static void endSolve() {
     if (g_pl) g_pl->onQuit();   // our onQuit hook detaches and restores everything
 }
 
+// ---------------------------------------------------------------------------
+// Built-in macro player
+// ---------------------------------------------------------------------------
+enum class PlayState { Running, Died, Finished };
+static PlayLayer* g_play = nullptr;            // level a macro is playing on
+static std::vector<Input> g_playMacro;
+static size_t g_playNext = 0;
+static PlayState g_playState = PlayState::Running;
+static int g_playEndPercent = 0;
+static std::vector<Input> g_pendingMacro;
+static std::string g_pendingNote;
+static Ref<CCLabelBMFont> g_playLabel = nullptr;
+
+static void updatePlayLabel() {
+    if (!g_play || !g_playLabel) return;
+    std::string txt;
+    switch (g_playState) {
+        case PlayState::Running:
+            txt = fmt::format("Macro playback  |  input {}/{}  |  {}%", g_playNext, g_playMacro.size(), g_play->getCurrentPercentInt());
+            break;
+        case PlayState::Died:
+            txt = fmt::format("Macro died at {}%  -  Esc: pause menu (restart / exit)", g_playEndPercent);
+            break;
+        case PlayState::Finished:
+            txt = "Macro finished the level!  -  Esc: pause menu (restart / exit)";
+            break;
+    }
+    g_playLabel->setString(txt.c_str());
+    g_playLabel->setColor(g_playState == PlayState::Died ? ccColor3B{255, 90, 90}
+                        : g_playState == PlayState::Finished ? ccColor3B{90, 255, 120} : ccColor3B{255, 255, 255});
+}
+
+static void startPlayback(PlayLayer* pl, std::vector<Input> macro) {
+    g_play = pl;
+    g_playMacro = std::move(macro);
+    g_playNext = 0;
+    g_playState = PlayState::Running;
+    pl->setVisible(true);
+    mute(false);
+    if (auto scene = pl->getParent()) {
+        auto win = CCDirector::get()->getWinSize();
+        g_playLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        g_playLabel->setScale(0.35f);
+        g_playLabel->setAnchorPoint({0.5f, 1.f});
+        g_playLabel->setPosition({win.width / 2, win.height - 4});
+        scene->addChild(g_playLabel, 1000);
+    }
+    pl->resetLevel();
+    pl->startMusic();
+    updatePlayLabel();
+}
+
+static void stopPlayback() {
+    if (g_playLabel) { g_playLabel->removeFromParent(); g_playLabel = nullptr; }
+    g_play = nullptr;
+    g_playMacro.clear();
+}
+
 class SolverPopup;
 static void showSolverPopup(CCNode* scene);
 // ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
+// "ours": a level AutoSolver controls (solving, playing a macro, or closing).
+// Nothing in it may record attempts, jumps, best % or a completion.
 static bool isOurLayer(void* layer) {
+    return layer && ((g_pl && static_cast<void*>(g_pl) == layer) || layer == g_exitingLayer ||
+                     (g_play && static_cast<void*>(g_play) == layer));
+}
+static bool isSolverLayer(void* layer) {
     return layer && ((g_pl && static_cast<void*>(g_pl) == layer) || layer == g_exitingLayer);
 }
 
@@ -208,17 +274,31 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
         void* self = static_cast<PlayLayer*>(static_cast<GJBaseGameLayer*>(this));
         if (self == g_exitingLayer) return;
         if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_stepping) return;
+        // macro playback: freeze once it died or finished (pause menu still works)
+        if (g_play && self == static_cast<void*>(g_play) && g_playState != PlayState::Running) return;
         GJBaseGameLayer::update(dt);
+        if (g_play && self == static_cast<void*>(g_play)) updatePlayLabel();
     }
     // ignore real clicks/keys on the solved level
     void handleButton(bool down, int button, bool p1) {
         if (g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && !g_internalClick) return;
         if (g_exitingLayer && static_cast<void*>(static_cast<PlayLayer*>(static_cast<GJBaseGameLayer*>(this))) == g_exitingLayer) return;
+        // the macro is in control during playback
+        if (g_play && static_cast<GJBaseGameLayer*>(g_play) == this && !g_internalClick) return;
         GJBaseGameLayer::handleButton(down, button, p1);
     }
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         bool sim = g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && solverActive();
         if (sim) solverTickBegin((int)m_gameState.m_currentProgress);
+        if (g_play && static_cast<GJBaseGameLayer*>(g_play) == this && g_playState == PlayState::Running) {
+            // same timing as the solver: inputs for this tick go in before GD processes it
+            int tick = (int)m_gameState.m_currentProgress;
+            while (g_playNext < g_playMacro.size() && g_playMacro[g_playNext].tick <= tick) {
+                g_internalClick = true;
+                GJBaseGameLayer::handleButton(g_playMacro[g_playNext++].down, 1, true);
+                g_internalClick = false;
+            }
+        }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         if (sim && !isHalfTick && solverActive()) solverTickEnd((int)m_gameState.m_currentProgress);
     }
@@ -228,6 +308,7 @@ class $modify(ASPlayer, PlayerObject) {
     // simulated jumps must not add to your profile's jump count
     void incrementJumps() {
         if (g_pl && (this == g_pl->m_player1 || this == g_pl->m_player2)) return;
+        if (g_play && (this == g_play->m_player1 || this == g_play->m_player2)) return;
         PlayerObject::incrementJumps();
     }
 };
@@ -239,11 +320,20 @@ class $modify(ASPlayLayer, PlayLayer) {
         // a new level object may reuse the old address; it's not the closing one
         if (static_cast<void*>(this) == g_exitingLayer) g_exitingLayer = nullptr;
         // a different level started while AutoSolve was waiting: stand down
-        if (g_pending && level != g_level) { PendingTimer::get()->stop(); cancelPending(); }
+        if ((g_pending || g_pendingPlay) && level != g_level) { PendingTimer::get()->stop(); cancelPending(); }
         return PlayLayer::init(level, dontCreateObjects);
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
+        if (g_play == this) {
+            // playback: stop and show where it died; nothing is recorded
+            if (obj != m_anticheatSpike && g_playState == PlayState::Running) {
+                g_playState = PlayState::Died;
+                g_playEndPercent = getCurrentPercentInt();
+                updatePlayLabel();
+            }
+            return;
+        }
         if (ours()) {
             if (g_pl == this && obj != m_anticheatSpike) solverPlayerDied((int)m_gameState.m_currentProgress);
             return; // never really dies: no death effect, no progress saved
@@ -251,11 +341,12 @@ class $modify(ASPlayLayer, PlayLayer) {
         PlayLayer::destroyPlayer(player, obj);
     }
     void levelComplete() {
+        if (g_play == this) { g_playState = PlayState::Finished; updatePlayLabel(); return; }  // no rewards for a macro
         if (ours()) { if (g_pl == this) g_job.won = true; return; } // never awards a completion
         PlayLayer::levelComplete();
     }
     void startMusic() {
-        if (ours()) return;
+        if (isSolverLayer(this)) return;
         PlayLayer::startMusic();
     }
     void updateAttempts() { if (!ours()) PlayLayer::updateAttempts(); }
@@ -265,9 +356,26 @@ class $modify(ASPlayLayer, PlayLayer) {
         if (ours() && !g_ourStore) return;
         PlayLayer::storeCheckpoint(cp);
     }
-    void pauseGame(bool unfocused) { if (!ours()) PlayLayer::pauseGame(unfocused); }
+    void pauseGame(bool unfocused) { if (!isSolverLayer(this)) PlayLayer::pauseGame(unfocused); }
+
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        if (g_play == this) {          // restart from the pause menu: play the macro again
+            g_playNext = 0;
+            g_playState = PlayState::Running;
+            updatePlayLabel();
+        }
+    }
 
     void startGame() {
+        if (g_pendingPlay && m_level == g_level) {
+            g_pendingPlay = false;
+            PendingTimer::get()->stop();
+            PlayLayer::startGame();
+            startPlayback(this, std::move(g_pendingMacro));
+            if (!g_pendingNote.empty()) Notification::create(g_pendingNote, NotificationIcon::Info, 4.f)->show();
+            return;
+        }
         bool solve = g_pending && m_level == g_level;
         if (solve) { g_pending = false; PendingTimer::get()->stop(); g_pl = this; }
         PlayLayer::startGame();
@@ -279,6 +387,14 @@ class $modify(ASPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
+        if (g_play == this) {
+            stopPlayback();
+            g_exitingLayer = this;   // frozen and harmless while GD transitions out
+            PlayLayer::onQuit();
+            restoreStats();
+            resumeOtherMods();
+            return;
+        }
         if (g_pl == this) {
             detachFromLevel(this);
             PlayLayer::onQuit();
@@ -369,17 +485,39 @@ protected:
         m_exportMenu->setVisible(false);
         int i = 0;
         for (auto ext : {"json", "gdr", "gdr2"}) {
-            auto spr = ButtonSprite::create(fmt::format(".{}", ext).c_str(), "goldFont.fnt", "GJ_button_01.png", 0.7f);
+            auto spr = ButtonSprite::create(fmt::format(".{}", ext).c_str(), "goldFont.fnt", "GJ_button_01.png", 0.65f);
             auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(SolverPopup::onExport));
             btn->setUserObject(CCString::create(ext));
-            btn->setPosition({(i - 1) * 95.f, 0});
+            btn->setPosition({-120.f + i * 72.f, 0});
             m_exportMenu->addChild(btn);
             ++i;
         }
+        auto playSpr = ButtonSprite::create("Play", "goldFont.fnt", "GJ_button_02.png", 0.65f);
+        auto playBtn = CCMenuItemSpriteExtra::create(playSpr, this, menu_selector(SolverPopup::onPlayMacro));
+        playBtn->setPosition({110.f, 0});
+        m_exportMenu->addChild(playBtn);
         m_mainLayer->addChild(m_exportMenu);
 
         this->scheduleUpdate();
         return true;
+    }
+
+    bool m_handedOff = false;   // the level was handed to the macro player
+
+    // Watch the solved macro on this level (the level is already loaded)
+    void onPlayMacro(CCObject*) {
+        auto pl = g_pl;
+        if (!pl || g_phase != Phase::Done) return;
+        g_phase = Phase::Idle;
+        g_job.active = false;
+        clearAllSafe();
+        if (pl->m_isPracticeMode) pl->togglePracticeMode(false);
+        g_pl = nullptr;                 // the solver lets go; the player takes over
+        m_handedOff = true;
+        Ref<SolverPopup> self = this;
+        this->unscheduleUpdate();
+        Popup::onClose(nullptr);
+        startPlayback(pl, g_result);
     }
 
     void onExport(CCObject* sender) {
@@ -412,7 +550,7 @@ protected:
             case Phase::Done:
                 m_status->setString("Solved!");
                 m_status->setColor({80, 255, 120});
-                m_detail->setString((g_message + "\nExport the macro:").c_str());
+                m_detail->setString((g_message + "\nExport the macro, or Play it right here:").c_str());
                 m_exportMenu->setVisible(true);
                 g_bestPercent = 100;
                 break;
@@ -439,7 +577,7 @@ public:
         Ref<SolverPopup> self = this;   // stay alive until we're done here
         this->unscheduleUpdate();
         Popup::onClose(sender);
-        endSolve();   // leave the level and go back to the level page
+        if (!m_handedOff) endSolve();   // leave the level and go back to the level page
     }
 };
 
@@ -454,7 +592,7 @@ static void showSolverPopup(CCNode* scene) {
 // Level page button
 // ---------------------------------------------------------------------------
 static bool prepareSolve(GJGameLevel* level) {
-    if (!level || g_pl || g_pending) return false;
+    if (!level || g_pl || g_play || g_pending || g_pendingPlay) return false;
     if (level->m_levelString.empty()) {
         FLAlertLayer::create("AutoSolver", "Download the level first (it needs the level data).", "OK")->show();
         return false;
@@ -470,13 +608,52 @@ static bool prepareSolve(GJGameLevel* level) {
     return true;
 }
 
-static void addButton(CCNode* layer, CCObject* target, SEL_MenuHandler sel) {
+#include "import.inl"
+
+// Pick a .json / .gdr / .gdr2 macro and play it on this level.
+static bool preparePlay(GJGameLevel* level, std::vector<Input> macro, std::string note) {
+    if (!level || g_pl || g_play || g_pending || g_pendingPlay) return false;
+    if (level->m_levelString.empty()) {
+        FLAlertLayer::create("AutoSolver", "Download the level first (it needs the level data).", "OK")->show();
+        return false;
+    }
+    releaseRetired();
+    g_level = level;
+    g_levelRef = level;
+    snapshotStats(level);
+    pauseOtherMods();
+    g_pendingMacro = std::move(macro);
+    g_pendingNote = std::move(note);
+    g_pendingPlay = true;
+    PendingTimer::get()->start();
+    return true;
+}
+
+static void pickMacroThen(std::function<void(std::vector<Input>, std::string)> onLoaded) {
+    file::FilePickOptions opts;
+    opts.filters.push_back({"Macro (.json, .gdr, .gdr2)", {"*.json", "*.gdr", "*.gdr2"}});
+    async::spawn(file::pick(file::PickMode::OpenFile, opts), [onLoaded](file::PickResult res) {
+        if (!res || !res.unwrap()) return;
+        auto data = file::readBinary(*res.unwrap());
+        if (!data) { FLAlertLayer::create("Play Macro", "Couldn't read that file.", "OK")->show(); return; }
+        auto r = macroimport::importMacro(data.unwrap());
+        if (!r.error.empty()) { FLAlertLayer::create("Play Macro", r.error, "OK")->show(); return; }
+        onLoaded(std::move(r.inputs), std::move(r.note));
+    });
+}
+
+static void addButton(CCNode* layer, CCObject* target, SEL_MenuHandler sel, SEL_MenuHandler playSel) {
     auto win = CCDirector::get()->getWinSize();
     auto menu = CCMenu::create();
     menu->setID("autosolver-menu"_spr);
     auto btn = CCMenuItemSpriteExtra::create(
         ButtonSprite::create("AutoSolve", "goldFont.fnt", "GJ_button_01.png", 0.7f), target, sel);
+    btn->setPosition({0.f, 18.f});
     menu->addChild(btn);
+    auto play = CCMenuItemSpriteExtra::create(
+        ButtonSprite::create("Play Macro", "goldFont.fnt", "GJ_button_02.png", 0.6f), target, playSel);
+    play->setPosition({0.f, -18.f});
+    menu->addChild(play);
     menu->setPosition({62.f, win.height / 2.f});
     layer->addChild(menu, 50);
 }
@@ -484,17 +661,31 @@ static void addButton(CCNode* layer, CCObject* target, SEL_MenuHandler sel) {
 class $modify(ASLevelInfo, LevelInfoLayer) {
     bool init(GJGameLevel* level, bool challenge) {
         if (!LevelInfoLayer::init(level, challenge)) return false;
-        addButton(this, this, menu_selector(ASLevelInfo::onAutoSolve));
+        addButton(this, this, menu_selector(ASLevelInfo::onAutoSolve), menu_selector(ASLevelInfo::onPlayMacro));
         return true;
     }
     void onAutoSolve(CCObject* s) { if (prepareSolve(m_level)) this->onPlay(s); }
+    void onPlayMacro(CCObject* s) {
+        Ref<ASLevelInfo> self = this;
+        Ref<CCObject> sender = s;
+        pickMacroThen([self, sender](std::vector<Input> m, std::string note) {
+            if (preparePlay(self->m_level, std::move(m), std::move(note))) self->onPlay(sender);
+        });
+    }
 };
 
 class $modify(ASEditLevel, EditLevelLayer) {
     bool init(GJGameLevel* level) {
         if (!EditLevelLayer::init(level)) return false;
-        addButton(this, this, menu_selector(ASEditLevel::onAutoSolve));
+        addButton(this, this, menu_selector(ASEditLevel::onAutoSolve), menu_selector(ASEditLevel::onPlayMacro));
         return true;
     }
     void onAutoSolve(CCObject* s) { if (prepareSolve(m_level)) this->onPlay(s); }
+    void onPlayMacro(CCObject* s) {
+        Ref<ASEditLevel> self = this;
+        Ref<CCObject> sender = s;
+        pickMacroThen([self, sender](std::vector<Input> m, std::string note) {
+            if (preparePlay(self->m_level, std::move(m), std::move(note))) self->onPlay(sender);
+        });
+    }
 };
