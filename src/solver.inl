@@ -102,26 +102,75 @@ static uint64_t hashInputs(std::vector<Input> const& v) {
     return h;
 }
 
-// Safe points follow the pattern of the Practice Checkpoint Permanence mod:
-// createCheckpoint() only (no storeCheckpoint, so nothing is added to the level),
-// put into m_checkpointArray just for the duration of a resetLevel(), and simply
-// released when no longer needed. Adding/removing physical checkpoint objects
-// behind GD's back is what left freed objects in the level (visibility crash).
-static std::vector<CheckpointObject*> g_retired;   // unused now; kept for teardown symmetry
-static void clearSafeFrom(int tick) {
-    while (!g_safe.empty() && g_safe.back().applied >= tick) { g_safe.back().cp->release(); g_safe.pop_back(); }
-}
+// Safe points are GD practice checkpoints used exactly the way a player uses
+// practice mode: a stack in GD's own m_checkpointArray. Place one (createCheckpoint
+// + storeCheckpoint, what placing a checkpoint does), respawn at the last one
+// (resetLevel), delete the last one (removeCheckpoint, the X key). Nothing is ever
+// added to or removed from GD's list behind its back. g_safe mirrors GD's list 1:1;
+// if they ever disagree, safe points are abandoned for exact mode (known stable).
+static bool g_ourStore = false;                     // lets our own storeCheckpoint calls through
+static std::vector<CheckpointObject*> g_retired;   // unused; kept for teardown symmetry
 static void releaseRetired() {
     for (auto cp : g_retired) cp->release();
     g_retired.clear();
 }
-static void clearAllSafe() { clearSafeFrom(INT_MIN); }
 
 // Practice mode is switched only through GD's own togglePracticeMode (like the
-// pause-menu button), never by writing the flag: the toggle also sets up and tears
-// down the practice-mode objects GD's code expects.
+// pause-menu button), never by writing the flag.
 static void setPractice(bool on) {
     if (g_pl && g_pl->m_isPracticeMode != on) g_pl->togglePracticeMode(on);
+}
+
+static bool mirrorOk() {
+    auto arr = g_pl ? g_pl->m_checkpointArray : nullptr;
+    if (!arr || arr->count() != g_safe.size()) return false;
+    return g_safe.empty() || arr->lastObject() == g_safe.back().cp;
+}
+
+static void abandonSafePoints(std::string why) {
+    g_exactReason = std::move(why);
+    g_useSafe = false;
+    g_failed.clear();   // results gathered with checkpoints can't be fully trusted
+    for (auto& s : g_safe) s.cp->release();
+    g_safe.clear();
+    setPractice(false); // GD removes its own checkpoints when leaving practice mode
+}
+
+// delete the newest checkpoint, the way the X key does
+static bool popSafe() {
+    if (g_safe.empty()) return true;
+    if (!g_pl || !g_pl->m_isPracticeMode || !mirrorOk()) { abandonSafePoints("GD's checkpoint list changed unexpectedly"); return false; }
+    auto cp = g_safe.back().cp;
+    g_pl->removeCheckpoint(false);
+    g_safe.pop_back();
+    bool ok = mirrorOk();
+    cp->release();
+    if (!ok) { abandonSafePoints("deleting the last checkpoint didn't behave as expected"); return false; }
+    return true;
+}
+static void clearSafeFrom(int tick) {
+    while (!g_safe.empty() && g_safe.back().applied >= tick) if (!popSafe()) return;
+}
+static void clearAllSafe() {
+    while (!g_safe.empty()) if (!popSafe()) return;
+}
+
+// place a checkpoint at the current moment, the way the practice-mode button does
+static void pushSafe(int tick) {
+    if (!g_pl || !g_pl->m_isPracticeMode || !g_useSafe) return;
+    if (!g_safe.empty() && tick <= g_safe.back().tick) return;   // stack stays in time order
+    if (g_safe.size() >= 3000) return;
+    if (!mirrorOk()) { abandonSafePoints("GD's checkpoint list changed unexpectedly"); return; }
+    g_ourStore = true;
+    auto cp = g_pl->createCheckpoint();
+    if (cp) g_pl->storeCheckpoint(cp);
+    g_ourStore = false;
+    if (!cp) return;
+    cp->retain();
+    auto extra = std::make_shared<SafeExtra>();
+    captureExtra(*extra);
+    g_safe.push_back(SafePoint{tick, g_job.lastBegin, cp, std::move(extra), g_job.next, g_job.appliedHash});
+    if (!mirrorOk()) abandonSafePoints("placing a checkpoint didn't behave as expected");
 }
 
 static bool heldAfter(std::vector<Input> const& in, int tick) {
@@ -161,14 +210,14 @@ static void click(bool down) {
 // Simulation
 // ---------------------------------------------------------------------------
 static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
+    (void)changeTick; (void)makeSafe;
     if (g_job.held) click(false);
     g_job = SimJob{};
     g_job.active = true;
     g_job.inputs = std::move(inputs);
-    g_job.makeSafe = makeSafe && g_useSafe;
+    g_job.makeSafe = g_useSafe && !g_verifying;
     g_sims++; g_simsWindow++;
 
-    SafePoint* sp = nullptr;
     if (g_useSafe && !g_verifying) {
         // fingerprints of every prefix of the new input list
         std::vector<uint64_t> pre(g_job.inputs.size() + 1);
@@ -179,47 +228,39 @@ static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
             while (k < g_job.inputs.size() && g_job.inputs[k].tick <= s.applied) ++k;
             return k == s.prefixCount && pre[k] == s.prefixHash;
         };
-        if (makeSafe) {
-            // drop safe points made with different inputs (e.g. after backtracking)
-            std::vector<SafePoint> keep;
-            for (auto& s : g_safe) { if (matches(s)) keep.push_back(s); else s.cp->release(); }
-            g_safe.swap(keep);
-            if (!g_safe.empty()) sp = &g_safe.back();   // newest point with identical inputs so far
-        } else {
-            for (auto& s : g_safe) if (matches(s)) sp = &s;
-        }
-        (void)changeTick;
+        // checkpoints made with different inputs are always the newest ones: delete
+        // them newest-first, exactly like pressing X in practice mode
+        while (g_useSafe && !g_safe.empty() && !matches(g_safe.back())) popSafe();
     }
 
-    g_pl->m_checkpointArray->removeAllObjects();
-    if (sp) {
-        setPractice(true);                             // checkpoints only load in practice mode
-        g_pl->m_checkpointArray->addObject(sp->cp);   // only while GD respawns from it
-        g_pl->resetLevel();
-        g_pl->m_checkpointArray->removeObject(sp->cp);
-        if (sp->extra) restoreExtra(*sp->extra);
-        int t = (int)g_pl->m_gameState.m_currentProgress;
-        if (t == sp->tick) {
-            // inputs up to sp->applied were already in GD's state at the checkpoint
-            while (g_job.next < g_job.inputs.size() && g_job.inputs[g_job.next].tick <= sp->applied) g_job.next++;
-            g_job.lastBegin = sp->applied;
-            g_job.appliedHash = sp->prefixHash;
-            if (heldAfter(g_job.inputs, sp->applied)) click(true);
+    if (g_useSafe && !g_verifying) {
+        setPractice(true);
+        if (!g_safe.empty() && mirrorOk()) {
+            auto& sp = g_safe.back();
+            g_pl->resetLevel();                 // GD respawns at the last checkpoint
+            if (sp.extra) restoreExtra(*sp.extra);
+            int t = (int)g_pl->m_gameState.m_currentProgress;
+            if (t == sp.tick) {
+                // inputs up to sp.applied were already in GD's state at the checkpoint
+                while (g_job.next < g_job.inputs.size() && g_job.inputs[g_job.next].tick <= sp.applied) g_job.next++;
+                g_job.lastBegin = sp.applied;
+                g_job.appliedHash = sp.prefixHash;
+                if (heldAfter(g_job.inputs, sp.applied)) click(true);
+                return;
+            }
+            abandonSafePoints(fmt::format("checkpoint reload landed on tick {} instead of {}", t, sp.tick));
+        } else if (!g_safe.empty()) {
+            abandonSafePoints("GD's checkpoint list changed unexpectedly");
+        } else {
+            g_pl->resetLevel();                 // no checkpoints: GD respawns at the start
+            g_job.next = 0;
+            g_job.held = false;
             return;
         }
-        g_exactReason = fmt::format("checkpoint reload landed on tick {} instead of {}", t, sp->tick);
-        // checkpoint restore not tick-exact here -> exact (slower) mode from now on;
-        // earlier "mistakes" may have come from bad restores, so forget them
-        g_useSafe = false;
-        clearAllSafe();
-        g_failed.clear();
-        g_pl->m_checkpointArray->removeAllObjects();
     }
-    // From the start. With safe points on, the level stays in practice mode and an
-    // empty checkpoint list makes GD respawn at the start; the final check
-    // (g_verifying) and exact mode run in normal mode.
-    setPractice(g_useSafe && !g_verifying);
-    if (makeSafe) clearAllSafe();
+    // normal mode from the start: the final check, exact mode, or after abandoning
+    clearAllSafe();
+    setPractice(false);
     g_pl->resetLevel();
     g_job.next = 0;
     g_job.held = false;
@@ -385,17 +426,8 @@ static void stepSolver(double budgetSec) {
         } else { g_stallBatches = 0; g_lastTick = tick; }
         if (g_pl->getCurrentPercent() >= 100.f) g_job.won = true;
 
-        if (g_wantSafeAt >= 0 && !g_job.dead && !g_job.won && !g_pl->m_levelEndAnimationStarted) {
-            if (auto cp = g_pl->createCheckpoint()) {
-                cp->retain();
-                auto extra = std::make_shared<SafeExtra>();
-                captureExtra(*extra);
-                // keep g_safe sorted by tick (a restored run may add points after older ones)
-                SafePoint np{tick, g_job.lastBegin, cp, std::move(extra), g_job.next, g_job.appliedHash};
-                auto pos = std::upper_bound(g_safe.begin(), g_safe.end(), tick, [](int t, SafePoint const& a) { return t < a.tick; });
-                g_safe.insert(pos, std::move(np));
-            }
-        }
+        if (g_wantSafeAt >= 0 && !g_job.dead && !g_job.won && !g_pl->m_levelEndAnimationStarted)
+            pushSafe(tick);
         g_wantSafeAt = -1;
         if (g_pl->m_levelEndAnimationStarted) g_job.won = true;
         // a death anywhere in this step beats reaching the end afterwards
@@ -429,9 +461,8 @@ static void solverTickBegin(int tick) {
 static void solverTickEnd(int tick) {
     recordCtx(tick);
     int interval = (int)setting<int64_t>("safe-interval");
-    if (!g_job.dead && g_job.makeSafe && !g_job.held && interval > 0 && tick % interval == 0 &&
-        g_safe.size() < 20000 &&
-        std::none_of(g_safe.begin(), g_safe.end(), [&](SafePoint const& s) { return s.tick == tick && s.prefixCount == g_job.next && s.prefixHash == g_job.appliedHash; }))
+    if (!g_job.dead && g_job.makeSafe && g_useSafe && !g_job.held && interval > 0 && tick % interval == 0 &&
+        (g_safe.empty() || g_safe.back().tick < tick))
         g_wantSafeAt = tick;
 }
 

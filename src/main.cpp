@@ -174,8 +174,7 @@ static void beginSolving() {
 static void detachFromLevel(PlayLayer* pl) {
     g_phase = Phase::Idle;
     g_job.active = false;
-    clearAllSafe();   // our checkpoints were never added to the level; just release them
-    if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
+    clearAllSafe();   // delete our checkpoints newest-first through GD (like pressing X)
     if (pl->m_isPracticeMode) pl->togglePracticeMode(false);
     g_exitingLayer = pl;   // keep it frozen and harmless while GD transitions out
     g_pl = nullptr;
@@ -260,6 +259,12 @@ class $modify(ASPlayLayer, PlayLayer) {
         PlayLayer::startMusic();
     }
     void updateAttempts() { if (!ours()) PlayLayer::updateAttempts(); }
+    // GD's own automatic practice checkpoints would desync AutoSolver's checkpoint
+    // stack, so inside the solved level only AutoSolver places checkpoints.
+    void storeCheckpoint(CheckpointObject* cp) {
+        if (ours() && !g_ourStore) return;
+        PlayLayer::storeCheckpoint(cp);
+    }
     void pauseGame(bool unfocused) { if (!ours()) PlayLayer::pauseGame(unfocused); }
 
     void startGame() {

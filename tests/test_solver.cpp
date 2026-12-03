@@ -53,6 +53,7 @@ struct FakeArray {
     }
     void removeAllObjects() { for (auto c : v) c->release(); v.clear(); }
     unsigned count() const { return (unsigned)v.size(); }
+    CheckpointObject* lastObject() const { return v.empty() ? nullptr : v.back(); }
     ~FakeArray() { removeAllObjects(); }
 };
 struct FakeRings { unsigned n = 0; unsigned count() const { return n; } };
@@ -77,6 +78,7 @@ struct Level {
 static bool K_progressBeforePhysics = false; // which side of the physics step the tick counter moves
 static bool K_drift = false;                 // checkpoints restore slightly wrong state
 static bool K_tickMismatch = false;          // checkpoints restore to a different tick
+static bool K_foreign = false;               // GD adds checkpoints of its own
 
 struct GJBaseGameLayer {
     GameState m_gameState;
@@ -127,12 +129,26 @@ struct PlayLayer : GJBaseGameLayer {
         autoreleasePool.push_back(c); // "autoreleased": freed at end of frame unless retained
         return c;
     }
-    // The solver must never add/remove physical checkpoint objects any more.
-    int physicalObjects = 0;
-    void storeCheckpoint(CheckpointObject*) { std::printf("!! storeCheckpoint must not be used\n"); std::abort(); }
-    void removeCheckpoint(bool) { std::printf("!! removeCheckpoint must not be used\n"); std::abort(); }
+    // GD-like practice checkpoint stack
+    int physicalObjects = 0, foreignEvery = 0, stores = 0;
+    void storeCheckpoint(CheckpointObject* c) {
+        if (!m_isPracticeMode) { std::printf("!! storeCheckpoint outside practice mode\n"); std::abort(); }
+        m_checkpointArray->addObject(c); physicalObjects++; stores++;
+        // simulate GD adding a checkpoint of its own (e.g. an auto-checkpoint)
+        if (foreignEvery && stores % foreignEvery == 0) { auto f = new CheckpointObject(); *f = *c; f->refs = 0; m_checkpointArray->addObject(f); physicalObjects++; }
+    }
+    void removeCheckpoint(bool first) {
+        if (!m_isPracticeMode) { std::printf("!! removeCheckpoint outside practice mode\n"); std::abort(); }
+        if (m_checkpointArray->v.empty()) return;
+        auto c = first ? m_checkpointArray->v.front() : m_checkpointArray->v.back();
+        if (first) m_checkpointArray->v.erase(m_checkpointArray->v.begin()); else m_checkpointArray->v.pop_back();
+        physicalObjects--; c->release();
+    }
     int toggles = 0;
-    void togglePracticeMode(bool on) { toggles++; m_isPracticeMode = on; }
+    void togglePracticeMode(bool on) {
+        toggles++; m_isPracticeMode = on;
+        if (!on) { physicalObjects -= (int)m_checkpointArray->v.size(); m_checkpointArray->removeAllObjects(); }  // GD drops checkpoints when leaving practice
+    }
     // State GD's checkpoints do NOT restore (like item counters / timers):
     int itemCount = 0;
     std::vector<CheckpointObject*> autoreleasePool;
@@ -246,11 +262,12 @@ static Level makeLevel(std::mt19937& rng, bool withOrbs, bool withShip, bool wit
 }
 
 static double g_timeLimit = 120;
-struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; bool fellBackToExact = false; int toggles = 0; };
+struct Outcome { Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; bool fellBackToExact = false; int toggles = 0; bool mirrorOkAtEnd = true; };
 
 static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     PlayLayer* pl = new PlayLayer();
     pl->lvl = lvl; pl->fullReset();
+    pl->foreignEvery = K_foreign ? 7 : 0;
     g_pl = pl;
     // same init as beginSolving() in main.cpp
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
@@ -288,8 +305,9 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     // same teardown as detachFromLevel() + the level being destroyed later
     g_phase = Phase::Idle; g_job.active = false;
     clearAllSafe();
-    pl->m_checkpointArray->removeAllObjects();
+    if (pl->m_isPracticeMode) pl->togglePracticeMode(false);
     o.leftoverObjects = pl->physicalObjects;
+    o.mirrorOkAtEnd = pl->m_checkpointArray->count() == 0 && g_safe.empty();
     g_pl = nullptr;
     delete pl;
     releaseRetired();
@@ -335,16 +353,17 @@ int main(int argc, char** argv) {
     auto check = [&](bool ok, std::string const& what) { std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); if (!ok) failures++; };
     std::mt19937 rng(12345);
 
-    struct Cfg { const char* name; bool safe, progBefore, drift, mismatch; };
+    struct Cfg { const char* name; bool safe, progBefore, drift, mismatch, foreign = false; };
     std::vector<Cfg> cfgs = {
         {"safe points, tick after physics", true, false, false, false},
         {"safe points, tick before physics", true, true, false, false},
         {"no safe points (exact mode)", false, false, false, false},
         {"safe points with checkpoint drift", true, false, true, false},
         {"safe points with tick mismatch", true, false, false, true},
+        {"GD adds its own checkpoints", true, false, false, false, true},
     };
     for (auto& c : cfgs) {
-        S_safe = c.safe; K_progressBeforePhysics = c.progBefore; K_drift = c.drift; K_tickMismatch = c.mismatch;
+        S_safe = c.safe; K_progressBeforePhysics = c.progBefore; K_drift = c.drift; K_tickMismatch = c.mismatch; K_foreign = c.foreign;
         std::printf("== %s ==\n", c.name);
         for (int lv = 0; lv < 6; ++lv) {
             bool orbs = lv % 2 == 1, ship = lv >= 2, robot = lv >= 4;
@@ -357,8 +376,10 @@ int main(int argc, char** argv) {
                 o.phase == Phase::Failed ? " — " + o.msg : "");
             bool ok = o.phase == Phase::Done ? o.replayOk : o.phase == Phase::Failed;
             check(ok, desc + (o.phase == Phase::Done ? (o.replayOk ? " | replay from start: passes" : " | replay from start: DIES") : ""));
+            check(o.mirrorOkAtEnd, "GD's checkpoint list and AutoSolver's stayed in sync, empty at the end");
             check(o.toggles <= 6, std::format("practice mode switched only {} time(s) via togglePracticeMode", o.toggles));
-            if (c.safe && !c.drift && !c.mismatch)
+            if (c.foreign) check(o.fellBackToExact, "noticed GD's extra checkpoint and switched to exact mode");
+            if (c.safe && !c.drift && !c.mismatch && !c.foreign)
                 check(!o.fellBackToExact, "safe points stayed exact (item counter restored correctly)");
             check(g_liveCheckpoints == 0 && o.leftoverObjects == 0, std::format("no leaked checkpoints (live={}, leftover level objects={})", g_liveCheckpoints, o.leftoverObjects));
         }
@@ -372,12 +393,13 @@ int main(int argc, char** argv) {
         PlayLayer* pl = new PlayLayer();
         pl->lvl.length = 600; pl->lvl.modes.push_back({0, CUBE}); pl->fullReset();
         g_pl = pl; g_useSafe = true; g_phase = Phase::Solving; g_verifying = false;
+        pl->togglePracticeMode(true);
         startSim({}, 0, true);                      // run from the start, creating safe points
         for (int i = 0; i < 100 && g_job.active && pl->x < 400; ++i) {
             int before = pl->m_gameState.m_currentProgress, interval = (int)S["safe-interval"];
             int steps = std::max(1, std::min(8, interval - (before % interval)));
             g_stepping = true; pl->update(steps / 240.f); g_stepping = false;
-            if (g_wantSafeAt >= 0) { auto cp = pl->createCheckpoint(); cp->retain(); auto ex = std::make_shared<SafeExtra>(); captureExtra(*ex); g_safe.push_back({pl->m_gameState.m_currentProgress, g_job.lastBegin, cp, ex, g_job.next, g_job.appliedHash}); g_wantSafeAt = -1; }
+            if (g_wantSafeAt >= 0) { pushSafe(pl->m_gameState.m_currentProgress); g_wantSafeAt = -1; }
             pl->drainPool();
         }
         check(pl->itemCount == 1, std::format("item collected during the run (count={})", pl->itemCount));
