@@ -165,6 +165,7 @@ static void beginSolving() {
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
+    g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
     g_windowStart = now(); g_simsWindow = 0;
     g_phase = Phase::Solving;
     if (g_useSafe && !g_pl->m_isPracticeMode) g_pl->togglePracticeMode(true);   // GD's own switch, once

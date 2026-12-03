@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.4.1",
+	"version": "v1.5.0",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -34,7 +34,7 @@
 		"safe-interval": {
 			"type": "int",
 			"name": "Safe Point Interval (ticks)",
-			"default": 60,
+			"default": 30,
 			"min": 10,
 			"max": 2400
 		},
@@ -72,6 +72,39 @@
 			"default": 4,
 			"min": 0,
 			"max": 12
+		},
+		"learn-weight": {
+			"type": "int",
+			"name": "Learning Strength",
+			"default": 400,
+			"min": 0,
+			"max": 5000
+		},
+		"prune-air-taps": {
+			"type": "bool",
+			"name": "Skip Mid-Air Taps",
+			"description": "Don't test taps in mid-air for cube/ball/spider/robot (they do nothing).",
+			"default": true
+		},
+		"skip-resim": {
+			"type": "bool",
+			"name": "Reuse Last Attempt",
+			"default": true
+		},
+		"dead-end-after": {
+			"type": "int",
+			"name": "Dead-End Cut-Off (experimental)",
+			"description": "0 = off. Faster on very hard levels, slower on some others.",
+			"default": 0,
+			"min": 0,
+			"max": 400
+		},
+		"interleave": {
+			"type": "int",
+			"name": "Mix Input Types (experimental)",
+			"default": 0,
+			"min": 0,
+			"max": 20
 		}
 	}
 }

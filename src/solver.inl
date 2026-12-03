@@ -2,6 +2,7 @@
 // GD's API it needs. Included by main.cpp (real game) and by tests/ (a fake
 // level), so the exact same code is what gets tested.
 #pragma once
+#include <map>
 #include <memory>
 
 static void solverMute(bool on);   // provided by the includer
@@ -19,7 +20,8 @@ struct Input {
     bool down;
 };
 
-enum CtxFlags : uint8_t { CTX_GROUND = 1, CTX_RING = 2, CTX_HOLDMODE = 4, CTX_ROBOT = 8, CTX_VALID = 16 };
+// CTX_AIRTAP: modes where a tap in mid-air does something (UFO flap, swing flip)
+enum CtxFlags : uint8_t { CTX_GROUND = 1, CTX_RING = 2, CTX_HOLDMODE = 4, CTX_ROBOT = 8, CTX_VALID = 16, CTX_AIRTAP = 32 };
 
 // applied = last tick whose inputs had been fed to GD when the checkpoint was taken.
 // Recorded from what the input hook actually saw, so it doesn't depend on whether
@@ -82,6 +84,14 @@ static std::vector<Input> g_T;           // committed inputs ("inputs that made 
 static std::vector<SearchFrame> g_stack;
 static bool g_testing = false, g_verifying = false;
 static long long g_sims = 0;
+static long long g_ticksSimulated = 0;   // total physics ticks run (the real cost)
+static int g_cutoff = 0;          // current dead-end cut-off (0 = none)
+static bool g_cutoffHit = false;  // did the cut-off skip anything this pass?
+static int g_passes = 0;
+static long long g_checkpointsMade = 0;
+static long long g_frames = 0, g_reSims = 0, g_pops = 0, g_scanToStrong = 0, g_strongEvents = 0, g_scanNoStrong = 0, g_fallbackTries = 0;
+struct LastSim { uint64_t hash = 0; bool valid = false; int deathTick = 0; bool won = false; };
+static LastSim g_lastSim;
 static int g_bestTick = 0, g_bestPercent = 0;
 static double g_simsPerSec = 0;
 static long long g_simsWindow = 0;
@@ -167,6 +177,7 @@ static void pushSafe(int tick) {
     if (g_safe.size() >= 3000) return;
     if (!mirrorOk()) { abandonSafePoints("GD's checkpoint list changed unexpectedly"); return; }
     g_ourStore = true;
+    g_checkpointsMade++;
     auto cp = g_pl->createCheckpoint();
     if (cp) g_pl->storeCheckpoint(cp);
     g_ourStore = false;
@@ -201,6 +212,7 @@ static void recordCtx(int tick) {
     if (p->m_touchingRings && p->m_touchingRings->count() > 0) f |= CTX_RING;
     if (p->m_isShip || p->m_isDart) f |= CTX_HOLDMODE;
     if (p->m_isRobot) f |= CTX_ROBOT;
+    if (p->m_isBird || p->m_isSwing) f |= CTX_AIRTAP;
     g_ctx[tick] = f;
 }
 
@@ -291,7 +303,7 @@ static std::vector<Candidate> buildCandidates(int death) {
         int cls = ctxClass(c);
         int off = death - t;
         auto it = g_offsetWins[cls].find(off);
-        long bonus = it == g_offsetWins[cls].end() ? 0 : std::min(it->second, 50) * 400;
+        long bonus = it == g_offsetWins[cls].end() ? 0 : std::min(it->second, 50) * (long)setting<int64_t>("learn-weight");
         scored.push_back({base - bonus, Candidate{std::move(in), cls, off}});
     };
 
@@ -307,7 +319,9 @@ static std::vector<Candidate> buildCandidates(int death) {
         }
         bool useful = c & (CTX_RING | CTX_GROUND);
         int pri = (c & CTX_RING) ? 0 : (c & CTX_GROUND) ? 1 : 3;
-        add(pri * 100000L + dist, t, {{t, true}, {t + 1, false}}, c);           // tap
+        // A tap in mid-air (no orb) does nothing for cube/ball/spider/robot: skip it
+        bool noOpTap = !(c & (CTX_RING | CTX_GROUND | CTX_AIRTAP)) && setting<bool>("prune-air-taps");
+        if (!noOpTap) add(pri * 100000L + dist, t, {{t, true}, {t + 1, false}}, c);   // tap
         add((useful ? 2 : 4) * 100000L + dist, t, {{t, true}}, c);             // hold
     }
     // Local repair: re-time one of the last few committed inputs (e.g. the ship input
@@ -329,6 +343,24 @@ static std::vector<Candidate> buildCandidates(int death) {
         }
     }
     std::stable_sort(scored.begin(), scored.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    // Interleave the kinds of input (orb taps, ground taps, holds, re-timings, ...):
+    // a few of the best of each kind in turn, so every kind gets an early try.
+    int chunk = (int)setting<int64_t>("interleave");
+    if (chunk > 0) {
+        std::map<long, std::vector<std::pair<long, Candidate>>> byTier;
+        for (auto& sc : scored) byTier[sc.first / 100000L].push_back(std::move(sc));
+        std::vector<std::pair<long, Candidate>> mixed;
+        bool any = true;
+        std::map<long, size_t> pos;
+        while (any) {
+            any = false;
+            for (auto& [tier, list] : byTier) {
+                size_t& p = pos[tier];
+                for (int k = 0; k < chunk && p < list.size(); ++k, ++p) { mixed.push_back(std::move(list[p])); any = true; }
+            }
+        }
+        scored.swap(mixed);
+    }
     std::vector<Candidate> out;
     out.reserve(scored.size());
     for (auto& s : scored) out.push_back(std::move(s.second));
@@ -349,22 +381,42 @@ static void startCandidate(SearchFrame& f, size_t ci) {
     startSim(std::move(test), f.cands[ci].add.front().tick, true);
 }
 
+static void onSimDone();
 static void tryNext() {
     while (!g_stack.empty()) {
         auto& f = g_stack.back();
         g_T = f.base;
         if (!f.fallback) {
+            // Dead end detection: candidates are tried most promising first; if the
+            // first N got nowhere at all, the rest almost never do, so back out now.
+            if (g_cutoff > 0 && f.partial.empty() && f.fbIdx == 0 && (int)f.idx >= g_cutoff) { f.idx = f.cands.size(); g_cutoffHit = true; }
             while (f.idx < f.cands.size()) {
                 auto test = candidateInputs(f, f.cands[f.idx]);
                 if (g_failed.count(hashInputs(test))) { f.idx++; continue; } // don't repeat known mistakes
                 startCandidate(f, f.idx);
                 return;
             }
+            g_scanNoStrong++;
             // scanned everything: rank what's left by how far it got
             std::stable_sort(f.partial.begin() + f.fbIdx, f.partial.end(), [](auto& a, auto& b) { return a.first > b.first; });
             f.fallback = true;
         }
         if (f.fbIdx < f.partial.size()) {
+            auto test = candidateInputs(f, f.cands[f.partial[f.fbIdx].second]);
+            // The chosen option is usually the attempt that just ran: reuse its result
+            // instead of replaying it (its checkpoints and context are already in place).
+            if (setting<bool>("skip-resim") && g_lastSim.valid && g_lastSim.hash == hashInputs(test)) {
+                g_lastSim.valid = false;
+                g_job.inputs = std::move(test);
+                g_job.deathTick = g_lastSim.deathTick;
+                g_job.won = g_lastSim.won;
+                g_job.dead = !g_lastSim.won;
+                g_job.active = false;
+                g_testing = true;
+                onSimDone();
+                return;
+            }
+            g_reSims++; g_fallbackTries++;
             startCandidate(f, f.partial[f.fbIdx].second);
             return;
         }
@@ -374,13 +426,28 @@ static void tryNext() {
             continue;
         }
         g_stack.pop_back();
+        g_pops++;
         if (g_stack.empty()) break;
         g_stack.back().fbIdx++;           // children are always started from the ranked list
+    }
+    // Out of options. If the dead-end cut-off skipped anything, this pass wasn't
+    // exhaustive: loosen the cut-off 3x and search again, keeping everything learned
+    // (known dead ends, timing statistics). Only an exhaustive pass can give up.
+    if (g_cutoff > 0 && g_cutoffHit) {
+        g_cutoff *= 3;
+        if (g_cutoff > 400) g_cutoff = 0;
+        g_cutoffHit = false;
+        g_passes++;
+        g_T.clear();
+        g_testing = false;
+        startSim({}, 0, true);
+        return;
     }
     finish(Phase::Failed, fmt::format("No solution found. Best: {}%", g_bestPercent));
 }
 
 static void pushFrame(int death) {
+    g_frames++;
     SearchFrame f;
     f.death = death;
     f.committedBefore = g_T.size();
@@ -430,7 +497,7 @@ static void onSimDone() {
             // "works" but leaves the player in a bad state for what follows.
             if (improved) f.partial.push_back({g_job.won ? INT_MAX : g_job.deathTick, ci});
             else g_failed.insert(hashInputs(g_job.inputs));
-            if (strong) f.strongFound++;
+            if (strong) { f.strongFound++; g_strongEvents++; g_scanToStrong += (long long)f.idx + 1; }
             f.idx++;
             int want = (int)setting<int64_t>("choices");
             if (g_job.won || (strong && f.strongFound >= std::max(1, want))) {
@@ -462,6 +529,7 @@ static void stepSolver(double budgetSec) {
         g_pl->update(steps / 240.f);
         g_stepping = false;
         int tick = (int)g_pl->m_gameState.m_currentProgress;
+        g_ticksSimulated += std::max(0, tick - before);
         if (tick == g_lastTick) {
             if (++g_stallBatches > 2000) { finish(Phase::Failed, fmt::format("The level stopped advancing at tick {} ({}%).", tick, g_pl->getCurrentPercentInt())); return; }
         } else { g_stallBatches = 0; g_lastTick = tick; }
@@ -477,6 +545,7 @@ static void stepSolver(double budgetSec) {
         if (!g_job.dead && !g_job.won) continue;
 
         g_job.active = false;
+        g_lastSim = LastSim{hashInputs(g_job.inputs), !g_verifying, g_job.dead ? g_job.deathTick : tick, g_job.won};
         int reached = g_job.dead ? g_job.deathTick : tick;
         if (reached > g_bestTick) { g_bestTick = reached; g_bestPercent = g_pl->getCurrentPercentInt(); }
         onSimDone();
