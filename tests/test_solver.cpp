@@ -35,6 +35,7 @@ template <class T> static T setting(char const* k) {
     if constexpr (std::is_same_v<T, bool>) {
         if (key == "prune-air-taps") return envOr("PRUNE", 1) != 0;
         if (key == "skip-resim") return envOr("SKIPRESIM", 1) != 0;
+        if (key == "center-inputs") return envOr("CENTER", 1) != 0;
         return S_safe;
     }
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);

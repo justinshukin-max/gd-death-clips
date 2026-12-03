@@ -308,9 +308,27 @@ static std::vector<Candidate> buildCandidates(int death) {
         scored.push_back({base - bonus, Candidate{std::move(in), cls, off}});
     };
 
+    // Try timings from the middle of the usual window outward (not the last
+    // possible frame first): the learned typical offset per situation, else a third
+    // of the search window. Edge-of-window timings become the last resort.
+    bool center = setting<bool>("center-inputs");
+    int pref[5];
+    for (int k = 0; k < 5; ++k) {
+        long total = 0;
+        for (auto& [off, n] : g_offsetWins[k]) if (off < 1000) total += n;
+        pref[k] = std::max(6, back / 3);
+        if (total > 0) {
+            long half = (total + 1) / 2, acc = 0;
+            std::vector<std::pair<int, int>> v(g_offsetWins[k].begin(), g_offsetWins[k].end());
+            std::sort(v.begin(), v.end());
+            for (auto& [off, n] : v) { if (off >= 1000) continue; acc += n; if (acc >= half) { pref[k] = off; break; } }
+        }
+    }
+    auto centered = [&](uint8_t c, int dist) { return center ? std::abs(dist - pref[ctxClass(c)]) : dist; };
+
     for (int t = death - 1; t >= from; --t) {
         uint8_t c = ctxAt(t);
-        int dist = death - t;
+        int dist = centered(c, death - t);
         if (held) { add(((c & CTX_HOLDMODE) ? 0 : 1) * 100000L + dist, t, {{t, false}}, c); continue; }
         if (c & CTX_HOLDMODE) { add(dist, t, {{t, true}}, c); continue; }
         if ((c & CTX_ROBOT) && (c & CTX_GROUND)) {
