@@ -79,6 +79,7 @@ static bool g_useSafe = true;
 static std::string g_exactReason;   // why safe points were turned off (shown in the UI)
 static int g_wantSafeAt = -1;
 static std::vector<uint8_t> g_ctx;
+static std::vector<uint8_t> g_modeAt;   // game mode per tick (portal crossings = where it changes)
 
 static std::vector<Input> g_T;           // committed inputs ("inputs that made it")
 static std::vector<SearchFrame> g_stack;
@@ -215,6 +216,9 @@ static void recordCtx(int tick) {
     if (p->m_isRobot) f |= CTX_ROBOT;
     if (p->m_isBird || p->m_isSwing) f |= CTX_AIRTAP;
     g_ctx[tick] = f;
+    if ((size_t)tick >= g_modeAt.size()) g_modeAt.resize(tick + 2048, 0);
+    g_modeAt[tick] = 1 + (p->m_isShip ? 1 : p->m_isBall ? 2 : p->m_isBird ? 3 : p->m_isDart ? 4 :
+                          p->m_isRobot ? 5 : p->m_isSpider ? 6 : p->m_isSwing ? 7 : 0);
 }
 
 static void click(bool down) {
@@ -343,6 +347,50 @@ static std::vector<Candidate> buildCandidates(int death) {
         if (!noOpTap) add(pri * 100000L + dist, t, {{t, true}, {t + 1, false}}, c);   // tap
         add((useful ? 2 : 4) * 100000L + dist, t, {{t, true}}, c);             // hold
     }
+    // Portal awareness: a death soon after a game-mode change is usually caused by how
+    // the player entered it (height/speed coming out of the previous mode). Focus on the
+    // inputs just before the portal: re-time them with bigger shifts, and try inserting
+    // a short extra input before the portal.
+    int portalWin = (int)setting<int64_t>("portal-window");
+    if (portalWin > 0) {
+        int T = -1;
+        for (int t = death - 1; t > std::max(1, death - portalWin); --t) {
+            if ((size_t)t < g_modeAt.size() && g_modeAt[t] && g_modeAt[t - 1] && g_modeAt[t] != g_modeAt[t - 1]) { T = t; break; }
+        }
+        if (T > 0) {
+            int n2 = (int)g_T.size();
+            for (int j = 0; j < n2; ++j) {
+                if (g_T[j].tick < T - 90 || g_T[j].tick > T + 10) continue;
+                int prevT = j > 0 ? g_T[j - 1].tick : 0;
+                int nextT = j + 1 < n2 ? g_T[j + 1].tick : death;
+                for (int d : {-2, 2, -4, 4, -6, 6, -10, 10, -16, 16, -24, 24}) {
+                    int nt = g_T[j].tick + d;
+                    if (nt <= prevT || nt >= nextT) continue;
+                    Candidate c; c.keep = j;
+                    c.add.push_back({nt, g_T[j].down});
+                    for (int k = j + 1; k < n2; ++k) c.add.push_back(g_T[k]);
+                    c.cls = 4; c.offset = 2000 + d;
+                    scored.push_back({300000L + std::abs(d) * 50L + std::abs(T - g_T[j].tick), std::move(c)});
+                }
+            }
+            // insert a short press (blip) before the portal where the button is up
+            for (int u = std::max(1, T - 60); u <= T; u += 3) {
+                size_t j = 0; bool held2 = false;
+                while (j < g_T.size() && g_T[j].tick <= u) { held2 = g_T[j].down; ++j; }
+                if (held2) continue;
+                int nextT = j < g_T.size() ? g_T[j].tick : death;
+                for (int len : {2, 5, 9}) {
+                    if (u + len >= nextT) continue;
+                    Candidate c; c.keep = (int)j;
+                    c.add.push_back({u, true}); c.add.push_back({u + len, false});
+                    for (size_t k = j; k < g_T.size(); ++k) c.add.push_back(g_T[k]);
+                    c.cls = 4; c.offset = 3000 + len;
+                    scored.push_back({310000L + (T - u) * 20L + len, std::move(c)});
+                }
+            }
+        }
+    }
+
     // Local repair: re-time one of the last few committed inputs (e.g. the ship input
     // that left the player at the wrong height for the jumps that follow).
     int repairDepth = (int)setting<int64_t>("repair-depth");

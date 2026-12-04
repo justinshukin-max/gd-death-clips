@@ -39,6 +39,7 @@ template <class T> static T setting(char const* k) {
         return S_safe;
     }
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);
+    if (key == "portal-window") return (T)envOr("PORTAL", 120);
     if (key == "dead-end-after") return (T)envOr("DEADEND", 0);
     if (key == "interleave") return (T)envOr("INTERLEAVE", 0);
     else return (T)S.at(k);
@@ -283,7 +284,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     // same init as beginSolving() in main.cpp
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
-    g_ctx.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_ctx.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_stallBatches = 0; g_lastTick = -1;

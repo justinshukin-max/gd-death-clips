@@ -111,6 +111,14 @@
 			"name": "Prefer Safe Timings",
 			"description": "Try inputs from the middle of their usual timing window first, so the macro isn't full of last-possible-frame inputs. Edge timings are the last resort.",
 			"default": true
+		},
+		"portal-window": {
+			"type": "int",
+			"name": "Portal Focus (experimental)",
+			"description": "0 = off. After a death within this many ticks of a game-mode change, also re-time / insert inputs just before the portal. Was slower in testing.",
+			"default": 0,
+			"min": 0,
+			"max": 400
 		}
 	}
 }
