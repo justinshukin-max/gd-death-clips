@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.7.0",
+	"version": "v1.8.0",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -20,14 +20,14 @@
 			"type": "int",
 			"name": "Search Window (ticks)",
 			"description": "How far before a death (240 TPS ticks) to try inputs.",
-			"default": 90,
+			"default": 60,
 			"min": 5,
 			"max": 480
 		},
 		"lookahead": {
 			"type": "int",
 			"name": "Survival Lookahead (ticks)",
-			"default": 60,
+			"default": 30,
 			"min": 5,
 			"max": 480
 		},

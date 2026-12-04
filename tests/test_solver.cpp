@@ -26,8 +26,8 @@ namespace fmt { using std::format; }
 static int64_t envOr(const char* n, int64_t d) { auto v = std::getenv(n); return v ? std::atoll(v) : d; }
 
 static std::map<std::string, int64_t> S = {
-    {"search-back", 90}, {"lookahead", 60}, {"safe-interval", envOr("INTERVAL", 60)},
-    {"ticks-per-batch", 8}, {"max-sims", 300000}, {"frame-budget", 25}, {"choices", 1}, {"repair-depth", 4},
+    {"search-back", envOr("BACK", 60)}, {"lookahead", envOr("LOOK", 30)}, {"safe-interval", envOr("INTERVAL", 60)},
+    {"ticks-per-batch", 8}, {"max-sims", 300000}, {"frame-budget", 25}, {"choices", envOr("CHOICES", 1)}, {"repair-depth", envOr("REPAIR", 4)},
 };
 static bool S_safe = true;
 template <class T> static T setting(char const* k) {
@@ -39,7 +39,7 @@ template <class T> static T setting(char const* k) {
         return S_safe;
     }
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);
-    if (key == "portal-window") return (T)envOr("PORTAL", 120);
+    if (key == "portal-window") return (T)envOr("PORTAL", 0);
     if (key == "dead-end-after") return (T)envOr("DEADEND", 0);
     if (key == "interleave") return (T)envOr("INTERLEAVE", 0);
     else return (T)S.at(k);
