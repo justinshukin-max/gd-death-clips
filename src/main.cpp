@@ -603,7 +603,11 @@ protected:
         }
         switch (g_phase) {
             case Phase::Solving:
-                m_status->setString(g_polish.on ? fmt::format("Solved! Making timings safer... input {}/{}", g_polish.i + 1, g_polish.cur.size()) : g_verifying ? "Verifying 100% from the start..." : "Solving...");
+                {
+                    std::string st = g_polish.on ? fmt::format("Solved! Making timings safer... input {}/{}", std::min(g_polish.i + 1, g_polish.cur.size()), g_polish.cur.size())
+                                   : g_verifying ? std::string("Verifying 100% from the start...") : std::string("Solving...");
+                    m_status->setString(st.c_str());
+                }
                 m_detail->setString(fmt::format(
                     "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),
