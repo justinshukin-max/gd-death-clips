@@ -36,6 +36,7 @@ template <class T> static T setting(char const* k) {
         if (key == "prune-air-taps") return envOr("PRUNE", 1) != 0;
         if (key == "skip-resim") return envOr("SKIPRESIM", 1) != 0;
         if (key == "center-inputs") return envOr("CENTER", 1) != 0;
+        if (key == "widen-when-stuck") return envOr("WIDEN", 0) != 0;
         return S_safe;
     }
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);
@@ -291,6 +292,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
+    g_stuckSims = envOr("STUCK", 1500); g_simsAtBest = 0;
     g_stallBatches = 0; g_lastTick = -1;
     g_result.clear(); g_message.clear(); g_ticksSimulated = 0; g_checkpointsMade = 0; g_frames = 0; g_reSims = 0; g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
     g_phase = Phase::Solving;

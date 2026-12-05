@@ -64,7 +64,9 @@ struct SearchFrame {
     std::vector<char> robust;   // per candidate: still survives when shifted +-margin
     int checkCi = -1;           // candidate whose safety margin is being checked
     int checkStep = 0;
+    int widen = 0;              // times this decision was re-opened with a wider search
 };
+static int g_widenLevel = 0;    // used by buildCandidates: 0 normal, 1-2 wider
 
 enum class Phase { Idle, Loading, Solving, Done, Failed };
 
@@ -101,6 +103,8 @@ static int g_bestTick = 0, g_bestPercent = 0;
 static double g_simsPerSec = 0;
 static long long g_simsWindow = 0;
 static double g_windowStart = 0;
+static double g_ticksPerSec = 0;
+static long long g_ticksWindowStart = 0;
 
 // "learning": remembered failures + which timing offsets tend to work per situation
 static std::unordered_set<uint64_t> g_failed;
@@ -301,7 +305,8 @@ static void finish(Phase p, std::string msg) {
 // ----- candidate generation: mode/orb aware + learned offsets -----
 static std::vector<Candidate> buildCandidates(int death) {
     int lo = g_T.empty() ? 1 : g_T.back().tick + 1;
-    int back = (int)setting<int64_t>("search-back");
+    static constexpr int WIDEN_BACK[3] = {1, 3, 6};
+    int back = (int)setting<int64_t>("search-back") * WIDEN_BACK[std::clamp(g_widenLevel, 0, 2)];
     int from = std::max(lo, death - back);
     bool held = !g_T.empty() && g_T.back().down;
     auto ctxAt = [&](int t) -> uint8_t { return (t >= 0 && (size_t)t < g_ctx.size()) ? g_ctx[t] : 0; };
@@ -397,12 +402,27 @@ static std::vector<Candidate> buildCandidates(int death) {
 
     // Local repair: re-time one of the last few committed inputs (e.g. the ship input
     // that left the player at the wrong height for the jumps that follow).
-    int repairDepth = (int)setting<int64_t>("repair-depth");
+    int repairDepth = (int)setting<int64_t>("repair-depth") * (1 + 2 * g_widenLevel);
     int n = (int)g_T.size();
+    static const std::vector<int> SHIFTS = {-1, 1, -2, 2, -3, 3, -5, 5, -8, 8, -12, 12};
+    static const std::vector<int> SHIFTS_WIDE = {-1, 1, -2, 2, -3, 3, -5, 5, -8, 8, -12, 12, -18, 18, -26, 26, -36, 36};
+    // Stuck here (wider search): also try leaving out one of the recent inputs
+    // entirely (an orb/jump that was taken but shouldn't have been).
+    if (g_widenLevel > 0) {
+        for (int j = std::max(0, n - repairDepth); j < n; ++j) {
+            if (!g_T[j].down) continue;
+            int skip = (j + 1 < n && !g_T[j + 1].down) ? 2 : 1;      // press + its release
+            Candidate c; c.keep = j;
+            for (int k = j + skip; k < n; ++k) c.add.push_back(g_T[k]);
+            if (c.add.empty()) c.add.push_back({std::max(j > 0 ? g_T[j - 1].tick + 1 : 1, death - 1), false});
+            c.cls = 4; c.offset = 4000 + (n - j);
+            scored.push_back({240000L + (n - j) * 500L, std::move(c)});
+        }
+    }
     for (int j = std::max(0, n - repairDepth); j < n; ++j) {
         int prevT = j > 0 ? g_T[j - 1].tick : 0;
         int nextT = j + 1 < n ? g_T[j + 1].tick : death;
-        for (int d : {-1, 1, -2, 2, -3, 3, -5, 5, -8, 8, -12, 12}) {
+        for (int d : (g_widenLevel > 0 ? SHIFTS_WIDE : SHIFTS)) {
             int nt = g_T[j].tick + d;
             if (nt <= prevT || nt >= nextT) continue;
             Candidate c;
@@ -473,6 +493,9 @@ static void rankPartial(SearchFrame& f) {
     });
 }
 
+static long long g_widens = 0;
+static long long g_simsAtBest = 0;   // simulation count when the best progress last improved
+static long long g_stuckSims = 1500; // this many simulations without progress = stuck
 static void onSimDone();
 static void tryNext() {
     while (!g_stack.empty()) {
@@ -515,6 +538,20 @@ static void tryNext() {
         if (f.idx < f.cands.size()) {     // ranked options used up: keep scanning where we stopped
             f.fallback = false;
             f.strongFound = 0;
+            continue;
+        }
+        // Nothing here got past the death: before giving up on this decision, look
+        // again with a wider net (further back, more re-timings, dropping inputs).
+        if (f.widen < 2 && setting<bool>("widen-when-stuck") && g_sims - g_simsAtBest >= g_stuckSims) {
+            f.widen++;
+            g_widenLevel = f.widen;
+            std::vector<Input> saveT = g_T;
+            g_T = f.base;
+            f.cands = buildCandidates(f.death);
+            g_T = saveT;
+            g_widenLevel = 0;
+            f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.robust.clear();
+            g_widens++;
             continue;
         }
         g_stack.pop_back();
@@ -729,7 +766,7 @@ static void stepSolver(double budgetSec) {
         g_job.active = false;
         g_lastSim = LastSim{hashInputs(g_job.inputs), !g_verifying, g_job.dead ? g_job.deathTick : tick, g_job.won};
         int reached = g_job.dead ? g_job.deathTick : tick;
-        if (reached > g_bestTick) { g_bestTick = reached; g_bestPercent = g_pl->getCurrentPercentInt(); g_bestInputs = g_job.inputs; }
+        if (reached > g_bestTick) { g_simsAtBest = g_sims; g_bestTick = reached; g_bestPercent = g_pl->getCurrentPercentInt(); g_bestInputs = g_job.inputs; }
         onSimDone();
     }
 }

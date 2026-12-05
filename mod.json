@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.9.0",
+	"version": "v1.9.1",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -123,6 +123,12 @@
 			"name": "Safer Timings Pass (replays)",
 			"description": "After solving, each input is moved to the middle of the range of frames that still beat the level (every change is verified by a full replay). This is the most replays it may use. 0 = off.",
 			"default": 600, "min": 0, "max": 5000
+		},
+		"widen-when-stuck": {
+			"type": "bool",
+			"name": "Widen Search When Stuck (experimental)",
+			"description": "After 1500 simulations with no progress, re-open decisions with a wider search (further back, bigger re-timings, dropping inputs). Slower on most levels in testing.",
+			"default": false
 		},
 		"portal-window": {
 			"type": "int",

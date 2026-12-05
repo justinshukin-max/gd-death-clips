@@ -159,7 +159,7 @@ public:
 
 static void beginSolving() {
     if (g_pl->m_isPlatformer) { finish(Phase::Failed, "Platformer levels aren't supported."); return; }
-    g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
+    g_sims = 0; g_simsAtBest = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
     g_ctx.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
@@ -168,7 +168,7 @@ static void beginSolving() {
     g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
     g_bestInputs.clear();
     g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
-    g_windowStart = now(); g_simsWindow = 0;
+    g_windowStart = now(); g_simsWindow = 0; g_ticksWindowStart = g_ticksSimulated;
     g_phase = Phase::Solving;
     if (g_useSafe && !g_pl->m_isPracticeMode) g_pl->togglePracticeMode(true);   // GD's own switch, once
     startSim({}, 0, true);
@@ -599,6 +599,8 @@ protected:
         double t = now();
         if (t - g_windowStart >= 1.0) {
             g_simsPerSec = g_simsWindow / (t - g_windowStart);
+            g_ticksPerSec = (g_ticksSimulated - g_ticksWindowStart) / (t - g_windowStart);
+            g_ticksWindowStart = g_ticksSimulated;
             g_simsWindow = 0; g_windowStart = t;
         }
         switch (g_phase) {
@@ -609,8 +611,8 @@ protected:
                     m_status->setString(st.c_str());
                 }
                 m_detail->setString(fmt::format(
-                    "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
-                    g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),
+                    "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec, {:.0f} game ticks/sec)\nSafe points: {}   Remembered mistakes: {}   No progress for: {} sims{}",
+                    g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_ticksPerSec, g_safe.size(), g_failed.size(), g_sims - g_simsAtBest,
                     g_useSafe ? "" : "\n(exact mode: " + g_exactReason + ")").c_str());
                 if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}",
                     (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercent(), g_pl->m_player1->getPositionX(),
@@ -711,6 +713,8 @@ static void endWatch() {
     CCDirector::get()->getScheduler()->unscheduleSelector(schedule_selector(WatchTimer::fire), WatchTimer::get());
     auto pl = g_play;
     g_watchMode = false;
+    // solving was paused while watching: don't count that time in the speed shown
+    g_windowStart = now(); g_simsWindow = 0; g_ticksWindowStart = g_ticksSimulated;
     stopPlayback();
     if (!pl) return;
     pl->setVisible(false);
