@@ -61,6 +61,9 @@ struct SearchFrame {
     bool fallback = false;
     size_t fbIdx = 0;
     int strongFound = 0;     // working options found so far while scanning
+    std::vector<char> robust;   // per candidate: still survives when shifted +-margin
+    int checkCi = -1;           // candidate whose safety margin is being checked
+    int checkStep = 0;
 };
 
 enum class Phase { Idle, Loading, Solving, Done, Failed };
@@ -345,7 +348,8 @@ static std::vector<Candidate> buildCandidates(int death) {
         // A tap in mid-air (no orb) does nothing for cube/ball/spider/robot: skip it
         bool noOpTap = !(c & (CTX_RING | CTX_GROUND | CTX_AIRTAP)) && setting<bool>("prune-air-taps");
         if (!noOpTap) add(pri * 100000L + dist, t, {{t, true}, {t + 1, false}}, c);   // tap
-        add((useful ? 2 : 4) * 100000L + dist, t, {{t, true}}, c);             // hold
+        // hold: on an orb this is as important as a tap (dash orbs need a hold)
+        add(((c & CTX_RING) ? 0 : useful ? 2 : 4) * 100000L + dist + ((c & CTX_RING) ? 1 : 0), t, {{t, true}}, c);
     }
     // Portal awareness: a death soon after a game-mode change is usually caused by how
     // the player entered it (height/speed coming out of the previous mode). Focus on the
@@ -448,6 +452,27 @@ static void startCandidate(SearchFrame& f, size_t ci) {
     startSim(std::move(test), f.cands[ci].add.front().tick, true);
 }
 
+// A copy of candidate ci with its new inputs shifted by d ticks (for the safety
+// margin check). Empty if it can't be shifted (would collide with other inputs).
+static std::vector<Input> shiftedVariant(SearchFrame const& f, size_t ci, int d) {
+    auto const& c = f.cands[ci];
+    if (c.keep >= 0) return {};
+    int lo = f.base.empty() ? 0 : f.base.back().tick;
+    std::vector<Input> test = f.base;
+    for (auto in : c.add) { in.tick += d; if (in.tick <= lo || in.tick >= f.death) return {}; test.push_back(in); }
+    return test;
+}
+
+// Backups in order: options with a safety margin first, then the ones that got furthest.
+static void rankPartial(SearchFrame& f) {
+    auto isRobust = [&](size_t ci) { return ci < f.robust.size() && f.robust[ci]; };
+    std::stable_sort(f.partial.begin() + f.fbIdx, f.partial.end(), [&](auto& a, auto& b) {
+        bool ra = isRobust(a.second), rb = isRobust(b.second);
+        if (ra != rb) return ra;
+        return a.first > b.first;
+    });
+}
+
 static void onSimDone();
 static void tryNext() {
     while (!g_stack.empty()) {
@@ -465,7 +490,7 @@ static void tryNext() {
             }
             g_scanNoStrong++;
             // scanned everything: rank what's left by how far it got
-            std::stable_sort(f.partial.begin() + f.fbIdx, f.partial.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            rankPartial(f);
             f.fallback = true;
         }
         if (f.fbIdx < f.partial.size()) {
@@ -524,7 +549,66 @@ static void pushFrame(int death) {
     tryNext();
 }
 
+// ----- timing polish: after a verified solve, move each input to the middle of
+// the range of frames where the whole level still passes, so the macro isn't
+// frame-perfect where it doesn't have to be. Every change is a full replay. -----
+struct Polish {
+    bool on = false;
+    std::vector<Input> cur;     // always a version that passed from the start
+    size_t i = 0;
+    int side = -1, d = -1, lo = 0, hi = 0, replays = 0, moved = 0;
+};
+static Polish g_polish;
+static constexpr int POLISH_RANGE = 4;
+
+static void polishDone() {
+    g_polish.on = false;
+    g_verifying = false;
+    g_result = g_polish.cur;
+    g_bestInputs = g_polish.cur;
+    finish(Phase::Done, fmt::format("Solved & verified 100%! {} inputs ({} re-timed for safety), {} simulations.",
+        g_result.size(), g_polish.moved, g_sims));
+}
+
+// Start the next test replay, or move on / finish. Returns after starting a sim or finishing.
+static void polishNext() {
+    auto& P = g_polish;
+    int budget = (int)setting<int64_t>("polish-replays");
+    while (P.i < P.cur.size()) {
+        if (P.replays >= budget) { polishDone(); return; }
+        if (P.side != 0 && std::abs(P.d) <= POLISH_RANGE) {
+            auto v = P.cur;
+            v[P.i].tick += P.d;
+            bool okOrder = v[P.i].tick > 0 && (P.i == 0 || v[P.i].tick > v[P.i - 1].tick) && (P.i + 1 >= v.size() || v[P.i].tick < v[P.i + 1].tick);
+            if (okOrder) { P.replays++; g_verifying = true; startSim(std::move(v), 0, false); return; }
+        }
+        // this side is finished
+        if (P.side == -1) { P.side = 1; P.d = 1; continue; }
+        // both sides measured: move to the middle of the passing range
+        int c = (P.lo + P.hi) / 2;
+        if (c != 0) { P.cur[P.i].tick += c; P.moved++; }
+        P.i++; P.side = -1; P.d = -1; P.lo = P.hi = 0;
+    }
+    polishDone();
+}
+
+static void polishResult(bool passed) {
+    auto& P = g_polish;
+    if (passed) {
+        if (P.side == -1) P.lo = P.d; else P.hi = P.d;
+        P.d += P.side;
+    } else {
+        P.d = P.side * (POLISH_RANGE + 1);   // stop this side
+    }
+    polishNext();
+}
+
 static void onSimDone() {
+    if (g_polish.on) {
+        if (g_sims >= setting<int64_t>("max-sims")) { polishDone(); return; }
+        polishResult(g_job.won && !g_job.dead);
+        return;
+    }
     if (g_sims >= setting<int64_t>("max-sims")) {
         finish(Phase::Failed, fmt::format("Simulation limit reached. Best: {}%", g_bestPercent));
         return;
@@ -533,6 +617,13 @@ static void onSimDone() {
         g_verifying = false;
         if (g_job.won) {
             g_result = g_T;
+            if (setting<int64_t>("polish-replays") > 0 && !g_T.empty()) {
+                g_polish = Polish{};
+                g_polish.on = true;
+                g_polish.cur = g_T;
+                polishNext();
+                return;
+            }
             finish(Phase::Done, fmt::format("Solved & verified 100%! {} inputs, {} simulations.", g_T.size(), g_sims));
             return;
         }
@@ -557,19 +648,43 @@ static void onSimDone() {
         auto& cand = f.cands[ci];
         bool improved = g_job.won || g_job.deathTick > f.death;
         bool strong = g_job.won || g_job.deathTick > f.death + look;
-        if (!f.fallback) {
+        int margin = (int)setting<int64_t>("safety-margin");
+        if (!f.fallback && f.checkCi >= 0) {
+            // result of a safety-margin check: the option shifted by +-margin ticks
+            if (!strong) { f.checkCi = -1; f.idx++; tryNext(); return; }       // too precise: stays a backup
+            if (++f.checkStep < 2) {
+                auto v = shiftedVariant(f, (size_t)f.checkCi, +margin);
+                if (!v.empty()) { g_testing = true; startSim(std::move(v), 0, true); return; }
+                f.checkCi = -1; f.idx++; tryNext(); return;
+            }
+            if (f.robust.size() < f.cands.size()) f.robust.resize(f.cands.size(), 0);
+            f.robust[(size_t)f.checkCi] = 1;
+            f.checkCi = -1;
+            strong = true;
+            ci = f.idx;
+            // fall through: counts as a working option
+        } else if (!f.fallback) {
             // Don't commit to the first option that works: collect a few working
             // options, then continue with the one that survives longest (others
             // stay ranked as backups). Avoids greedy traps where an early choice
             // "works" but leaves the player in a bad state for what follows.
             if (improved) f.partial.push_back({g_job.won ? INT_MAX : g_job.deathTick, ci});
             else g_failed.insert(hashInputs(g_job.inputs));
+            // Safety margin: before counting it as working, check it still works a few
+            // frames earlier and later, so the macro isn't frame-perfect everywhere.
+            if (strong && !g_job.won && margin > 0) {
+                auto v = shiftedVariant(f, ci, -margin);
+                if (!v.empty()) { f.checkCi = (int)ci; f.checkStep = 0; g_testing = true; startSim(std::move(v), 0, true); return; }
+                f.idx++; tryNext(); return;                                        // can't shift: too tight, backup only
+            }
+        }
+        if (!f.fallback) {
             if (strong) { f.strongFound++; g_strongEvents++; g_scanToStrong += (long long)f.idx + 1; }
             f.idx++;
             int want = (int)setting<int64_t>("choices");
             if (g_job.won || (strong && f.strongFound >= std::max(1, want))) {
                 // enough working options: rank the untried ones, best first
-                std::stable_sort(f.partial.begin() + f.fbIdx, f.partial.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                rankPartial(f);
                 f.fallback = true;
             }
             tryNext();

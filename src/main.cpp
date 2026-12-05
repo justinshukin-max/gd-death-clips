@@ -164,6 +164,7 @@ static void beginSolving() {
     g_ctx.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
+    g_polish = Polish{};
     g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
     g_bestInputs.clear();
     g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
@@ -602,7 +603,7 @@ protected:
         }
         switch (g_phase) {
             case Phase::Solving:
-                m_status->setString(g_verifying ? "Verifying 100% from the start..." : "Solving...");
+                m_status->setString(g_polish.on ? fmt::format("Solved! Making timings safer... input {}/{}", g_polish.i + 1, g_polish.cur.size()) : g_verifying ? "Verifying 100% from the start..." : "Solving...");
                 m_detail->setString(fmt::format(
                     "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec)\nSafe points: {}   Remembered mistakes: {}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_safe.size(), g_failed.size(),

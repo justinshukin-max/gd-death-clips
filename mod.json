@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.8.0",
+	"version": "v1.9.0",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -111,6 +111,18 @@
 			"name": "Prefer Safe Timings",
 			"description": "Try inputs from the middle of their usual timing window first, so the macro isn't full of last-possible-frame inputs. Edge timings are the last resort.",
 			"default": true
+		},
+		"safety-margin": {
+			"type": "int",
+			"name": "Safety Margin (frames)",
+			"description": "While solving, an input only counts as good if it also works this many frames earlier and later. Frame-perfect inputs are used only as a last resort. 0 = off.",
+			"default": 0, "min": 0, "max": 6
+		},
+		"polish-replays": {
+			"type": "int",
+			"name": "Safer Timings Pass (replays)",
+			"description": "After solving, each input is moved to the middle of the range of frames that still beat the level (every change is verified by a full replay). This is the most replays it may use. 0 = off.",
+			"default": 600, "min": 0, "max": 5000
 		},
 		"portal-window": {
 			"type": "int",
