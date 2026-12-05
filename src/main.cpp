@@ -161,7 +161,7 @@ static void beginSolving() {
     if (g_pl->m_isPlatformer) { finish(Phase::Failed, "Platformer levels aren't supported."); return; }
     g_sims = 0; g_simsAtBest = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
-    g_ctx.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -325,8 +325,9 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
             // same timing as the solver: inputs for this tick go in before GD processes it
             int tick = (int)m_gameState.m_currentProgress;
             while (g_playNext < g_playMacro.size() && g_playMacro[g_playNext].tick <= tick) {
+                auto const& ip = g_playMacro[g_playNext++];
                 g_internalClick = true;
-                GJBaseGameLayer::handleButton(g_playMacro[g_playNext++].down, 1, true);
+                GJBaseGameLayer::handleButton(ip.down, 1, !(ip.p2 && m_levelSettings && m_levelSettings->m_twoPlayerMode));
                 g_internalClick = false;
             }
         }
@@ -366,7 +367,7 @@ class $modify(ASPlayLayer, PlayLayer) {
             return;
         }
         if (ours()) {
-            if (g_pl == this && obj != m_anticheatSpike) solverPlayerDied((int)m_gameState.m_currentProgress);
+            if (g_pl == this && obj != m_anticheatSpike) solverPlayerDied((int)m_gameState.m_currentProgress, player == m_player2 && g_twoPlayer);
             return; // never really dies: no death effect, no progress saved
         }
         PlayLayer::destroyPlayer(player, obj);
@@ -409,7 +410,7 @@ class $modify(ASPlayLayer, PlayLayer) {
             return;
         }
         bool solve = g_pending && m_level == g_level;
-        if (solve) { g_pending = false; PendingTimer::get()->stop(); g_pl = this; }
+        if (solve) { g_pending = false; PendingTimer::get()->stop(); g_pl = this; g_twoPlayer = m_levelSettings && m_levelSettings->m_twoPlayerMode; }
         PlayLayer::startGame();
         if (!solve || g_pl != this) return;
         this->setVisible(false);   // never shown: the solver screen covers everything

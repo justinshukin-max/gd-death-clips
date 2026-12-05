@@ -186,18 +186,18 @@ struct Result {
 
 // Converts frames to 240 TPS ticks, keeps player 1 jump presses/releases, and
 // enforces strict press/release alternation.
-static void finalize(std::vector<std::tuple<double, bool>> raw, Result& r, int skipped) {
+static void finalize(std::vector<std::tuple<double, bool, bool>> raw, Result& r, int skipped) {
     std::stable_sort(raw.begin(), raw.end(), [](auto& a, auto& b) { return std::get<0>(a) < std::get<0>(b); });
     double scale = (r.framerate > 0 && std::abs(r.framerate - 240.0) > 1e-6) ? 240.0 / r.framerate : 1.0;
-    bool held = false; int dropped = 0;
-    for (auto& [frame, down] : raw) {
-        if (down == held) { dropped++; continue; }
-        held = down;
-        r.inputs.push_back({(int)std::llround(frame * scale), down});
+    bool held[2] = {false, false}; int dropped = 0;
+    for (auto& [frame, down, p2] : raw) {
+        if (down == held[p2]) { dropped++; continue; }
+        held[p2] = down;
+        r.inputs.push_back({(int)std::llround(frame * scale), down, p2});
     }
     if (skipped || dropped || scale != 1.0)
         r.note = fmt::format("{}{}{}",
-            skipped ? fmt::format("{} player-2 / left-right input(s) skipped. ", skipped) : std::string(),
+            skipped ? fmt::format("{} left/right input(s) skipped. ", skipped) : std::string(),
             dropped ? fmt::format("{} repeated press/release(s) ignored. ", dropped) : std::string(),
             scale != 1.0 ? fmt::format("Converted from {:.0f} to 240 TPS.", r.framerate) : std::string());
 }
@@ -208,7 +208,7 @@ static Result fromTree(Val const& root) {
     if (auto fr = root.get("framerate")) r.framerate = fr->num(240);
     auto inputs = root.get("inputs");
     if (!inputs || inputs->kind != Val::Arr) { r.error = "Not a GDR macro (no \"inputs\" list)."; return r; }
-    std::vector<std::tuple<double, bool>> raw;
+    std::vector<std::tuple<double, bool, bool>> raw;
     int skipped = 0;
     for (auto const& in : inputs->a) {
         if (in.kind != Val::Obj) continue;
@@ -216,11 +216,11 @@ static Result fromTree(Val const& root) {
         if (!fr || !dn) continue;
         int btn = in.get("btn") ? (int)in.get("btn")->num(1) : 1;
         bool p2 = in.get("2p") ? in.get("2p")->boolean() : false;
-        if (btn != 1 || p2) { skipped++; continue; }
-        raw.push_back({fr->num(), dn->boolean()});
+        if (btn != 1) { skipped++; continue; }
+        raw.push_back({fr->num(), dn->boolean(), p2});
     }
     finalize(std::move(raw), r, skipped);
-    if (r.inputs.empty() && r.error.empty()) r.error = "The macro has no player-1 jump inputs.";
+    if (r.inputs.empty() && r.error.empty()) r.error = "The macro has no jump inputs.";
     return r;
 }
 
@@ -245,14 +245,14 @@ static Result importMacro(std::vector<uint8_t> const& data) {
             return r;
         }
         r.framerate = rep->framerate > 0 ? rep->framerate : 240.0;
-        std::vector<std::tuple<double, bool>> raw;
+        std::vector<std::tuple<double, bool, bool>> raw;
         int skipped = 0;
         for (auto& in : rep->inputs) {
-            if (in.button != 1 || in.player2) { skipped++; continue; }
-            raw.push_back({(double)in.frame, in.down});
+            if (in.button != 1) { skipped++; continue; }
+            raw.push_back({(double)in.frame, in.down, (bool)in.player2});
         }
         finalize(std::move(raw), r, skipped);
-        if (r.inputs.empty()) r.error = "The macro has no player-1 jump inputs.";
+        if (r.inputs.empty()) r.error = "The macro has no jump inputs.";
         return r;
     }
     size_t k = 0;

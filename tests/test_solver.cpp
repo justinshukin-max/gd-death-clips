@@ -55,6 +55,7 @@ struct CheckpointObject {
     void* m_physicalCheckpointObject = (void*)0x1;
     // snapshot
     int prog, x, y, vy, robotHold; bool ringUsed, onGround;
+    int y2 = 0, vy2 = 0; bool onGround2 = true;
     CheckpointObject() { g_liveCheckpoints++; }
     ~CheckpointObject() { g_liveCheckpoints--; }
     void retain() { refs++; }
@@ -87,6 +88,8 @@ struct Level {
     std::vector<std::pair<int, int>> pits;          // [a,b) no ground
     std::vector<std::pair<int, int>> orbs;          // [a,b] orb reachable
     std::vector<std::tuple<int, int, int, int>> corridors; // [a,b) floor, ceil (ship)
+    bool twoPlayer = false;
+    std::map<int, int> spikes2;                     // 2-player: spikes for player 2 (a cube)
 };
 
 // global test knobs
@@ -97,12 +100,13 @@ static bool K_foreign = false;               // GD adds checkpoints of its own
 
 struct GJBaseGameLayer {
     GameState m_gameState;
-    bool holding = false, prevHolding = false;
+    bool holding = false, prevHolding = false, holding2 = false, prevHolding2 = false;
+    bool twoP = false;
     virtual ~GJBaseGameLayer() = default;
-    void handleButton(bool down, int, bool) { holding = down; }
+    void handleButton(bool down, int, bool p1) { if (p1 || !twoP) holding = down; else holding2 = down; }
 };
 
-static void solverPlayerDied(int tick);
+static void solverPlayerDied(int tick, bool p2);
 static bool solverActive();
 static void solverTickBegin(int tick);
 static void solverTickEnd(int tick);
@@ -110,6 +114,8 @@ static void solverTickEnd(int tick);
 struct PlayLayer : GJBaseGameLayer {
     Level lvl;
     PlayerObject p1, *m_player1 = &p1;
+    PlayerObject p2o, *m_player2 = &p2o;
+    int y2 = 0, vy2 = 0;
     FakeArray arr, *m_checkpointArray = &arr;
     FakeRings rings;
     bool m_isPracticeMode = false, m_levelEndAnimationStarted = false, m_isPlatformer = false;
@@ -123,12 +129,14 @@ struct PlayLayer : GJBaseGameLayer {
     void fullReset() {
         x = 0; y = 0; vy = 0; robotHold = 0; ringUsed = false; holding = prevHolding = false; itemCount = 0;
         m_gameState.m_currentProgress = 0; m_levelEndAnimationStarted = false; p1.m_isOnGround = true;
+        y2 = 0; vy2 = 0; holding2 = prevHolding2 = false; p2o.m_isOnGround = true; twoP = lvl.twoPlayer;
     }
     void resetLevel() {
         if (m_isPracticeMode && m_checkpointArray->count() > 0) {
             auto c = m_checkpointArray->v.back();
             x = c->x; y = c->y; vy = c->vy; robotHold = c->robotHold; ringUsed = c->ringUsed;
             p1.m_isOnGround = c->onGround; m_gameState.m_currentProgress = c->prog;
+            y2 = c->y2; vy2 = c->vy2; p2o.m_isOnGround = c->onGround2; holding2 = prevHolding2 = false;
             holding = prevHolding = false;   // GD doesn't keep the held button across a respawn
             m_levelEndAnimationStarted = false;
             if (K_drift && (c->prog / 60) % 5 == 2) y += 3;
@@ -141,6 +149,7 @@ struct PlayLayer : GJBaseGameLayer {
         auto c = new CheckpointObject();
         c->prog = m_gameState.m_currentProgress; c->x = x; c->y = y; c->vy = vy;
         c->robotHold = robotHold; c->ringUsed = ringUsed; c->onGround = p1.m_isOnGround;
+        c->y2 = y2; c->vy2 = vy2; c->onGround2 = p2o.m_isOnGround;
         autoreleasePool.push_back(c); // "autoreleased": freed at end of frame unless retained
         return c;
     }
@@ -172,7 +181,7 @@ struct PlayLayer : GJBaseGameLayer {
     float getCurrentPercent() const { return std::min(100.f, 100.f * x / lvl.length); }
     int getCurrentPercentInt() const { return (int)getCurrentPercent(); }
 
-    void die();
+    void die(bool p2 = false);
 
     void physics() {
         Mode m = modeAt(x);
@@ -189,6 +198,10 @@ struct PlayLayer : GJBaseGameLayer {
             else vy -= 1;
         }
         prevHolding = holding;
+        if (lvl.twoPlayer) {   // player 2: a plain cube on its own track
+            if (p2o.m_isOnGround && holding2) { vy2 = 12; p2o.m_isOnGround = false; } else vy2 -= 1;
+            prevHolding2 = holding2;
+        }
         x += 1;
         y += vy;
         bool pit = inPit(x);
@@ -203,6 +216,12 @@ struct PlayLayer : GJBaseGameLayer {
         if (auto it = lvl.spikes.find(x); it != lvl.spikes.end() && y < it->second) die();
         if (pit && y < -10) die();
         for (auto [a, b, f, c] : lvl.corridors) if (x >= a && x < b && (y < f || y > c)) die();
+        if (lvl.twoPlayer) {
+            y2 += vy2;
+            if (y2 <= 0) { y2 = 0; vy2 = 0; p2o.m_isOnGround = true; } else p2o.m_isOnGround = false;
+            p2o.m_touchingRings = nullptr;
+            if (auto it = lvl.spikes2.find(x); it != lvl.spikes2.end() && y2 < it->second) die(true);
+        }
         if (x >= lvl.length) m_levelEndAnimationStarted = true;
     }
     void processCommands();
@@ -220,7 +239,7 @@ static void captureExtra(SafeExtra& e) { e.itemCount = g_pl->itemCount; }
 static void restoreExtra(SafeExtra const& e) { g_pl->itemCount = e.itemCount; }
 
 // these mirror the destroyPlayer / processCommands hooks in main.cpp
-void PlayLayer::die() { if (g_pl == this) solverPlayerDied(m_gameState.m_currentProgress); }
+void PlayLayer::die(bool p2) { if (g_pl == this) solverPlayerDied(m_gameState.m_currentProgress, p2 && g_twoPlayer); }
 void PlayLayer::processCommands() {
     bool sim = g_pl == this && solverActive();
     if (sim) solverTickBegin(m_gameState.m_currentProgress);
@@ -238,7 +257,7 @@ static bool replayPasses(Level const& lvl, std::vector<Input> const& macro) {
     size_t next = 0; bool died = false;
     for (int guard = 0; guard < lvl.length * 4 && !pl.m_levelEndAnimationStarted; ++guard) {
         int tick = pl.m_gameState.m_currentProgress;
-        while (next < macro.size() && macro[next].tick <= tick) pl.holding = macro[next++].down;
+        while (next < macro.size() && macro[next].tick <= tick) { auto& m = macro[next++]; pl.handleButton(m.down, 1, !m.p2); }
         Level const& L = pl.lvl; (void)L;
         int before = pl.x;
         if (K_progressBeforePhysics) { pl.m_gameState.m_currentProgress++; pl.physics(); }
@@ -248,6 +267,7 @@ static bool replayPasses(Level const& lvl, std::vector<Input> const& macro) {
         if (auto it = lvl.spikes.find(pl.x); it != lvl.spikes.end() && pl.y < it->second) died = true;
         if (pl.inPit(pl.x) && pl.y < -10) died = true;
         for (auto [a, b, f, c] : lvl.corridors) if (pl.x >= a && pl.x < b && (pl.y < f || pl.y > c)) died = true;
+        if (lvl.twoPlayer) if (auto it = lvl.spikes2.find(pl.x); it != lvl.spikes2.end() && pl.y2 < it->second) died = true;
         if (died) break;
         (void)before;
     }
@@ -288,7 +308,8 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     // same init as beginSolving() in main.cpp
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
-    g_ctx.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_twoPlayer = lvl.twoPlayer; g_otherPass = envOr("OTHER", 2); g_mergeInputs = envOr("MERGE", 1) != 0;
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -446,9 +467,36 @@ static int fuzz(int count) {
     return fails;
 }
 
+// 2-player levels: player 1 gets the usual random level, player 2 (a cube on its own
+// track) gets its own spikes. Both must survive; the macro must control both.
+static int duo(int count) {
+    std::mt19937 rng(4242);
+    int solved = 0, fails = 0, slow = 0, withP2 = 0; long long sims = 0;
+    for (int n = 0; n < count; ++n) {
+        S_safe = rng() % 4 != 0; S["max-sims"] = 60000;
+        Level L; L.length = 500 + rng() % 700; L.modes.push_back({0, CUBE}); L.twoPlayer = true;
+        for (int x = 70; x < L.length - 40; x += 45 + rng() % 60) L.spikes[x] = 5 + rng() % 35;
+        for (int x = 90; x < L.length - 40; x += 45 + rng() % 60) L.spikes2[x] = 5 + rng() % 35;
+        if (rng() % 2) { int a = 200 + rng() % 100; L.modes.push_back({a, SHIP}); L.corridors.push_back({a + 30, a + 120, rng() % 20, 50 + rng() % 40}); L.modes.push_back({a + 130, CUBE});
+                         for (auto it = L.spikes.begin(); it != L.spikes.end();) it = (it->first > a - 40 && it->first < a + 170) ? L.spikes.erase(it) : std::next(it); }
+        g_timeLimit = 20; Outcome o = runSolve(L); g_timeLimit = 120;
+        if (o.phase == Phase::Solving) slow++;
+        if (o.phase == Phase::Done) {
+            if (!o.replayOk) { fails++; std::printf("  [FAIL] duo %d: false solve\n", n); continue; }
+            solved++; sims += o.sims;
+            bool any = false; for (auto& i : g_lastResult) any |= i.p2; withP2 += any;
+        }
+        if (g_liveCheckpoints != 0 || o.leftoverObjects) { fails++; std::printf("  [FAIL] duo %d: leaked checkpoints\n", n); }
+    }
+    std::printf("duo: %d two-player levels, %d solved (verified by replay; %d used player-2 inputs), avg %lld sims, %d timed out, %d failure(s)\n",
+        count, solved, withP2, solved ? sims / solved : 0, slow, fails);
+    return fails;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "hard") { int c = argc > 2 ? std::atoi(argv[2]) : 40; int r1 = hard(c, 6), r2 = hard(c, 3); return (r1 < 0 || r2 < 0) ? 1 : 0; }
+    if (argc > 1 && std::string(argv[1]) == "duo") return duo(argc > 2 ? std::atoi(argv[2]) : 40) ? 1 : 0;
     if (argc > 1 && std::string(argv[1]) == "fuzz") return fuzz(argc > 2 ? std::atoi(argv[2]) : 60) ? 1 : 0;
     int failures = 0;
     auto check = [&](bool ok, std::string const& what) { std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); if (!ok) failures++; };

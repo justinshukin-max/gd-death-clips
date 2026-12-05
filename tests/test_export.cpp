@@ -14,7 +14,7 @@
 
 namespace fmt { using std::format; }
 
-struct Input { int tick; bool down; };
+struct Input { int tick; bool down; bool p2 = false; };
 static std::vector<Input> g_result;
 static std::string g_name = "Test \"Level\" \\ with ünicode\nand newline";
 static std::string levelName() { return g_name; }
@@ -52,16 +52,16 @@ int main(int argc, char** argv) {
                   r.gameVersion == 22091 && r.framerate == 240.0 && r.botInfo.name == "AutoSolver";
         for (size_t i = 0; ok && i < g_result.size(); ++i)
             ok = r.inputs[i].frame == (uint64_t)g_result[i].tick && r.inputs[i].down == g_result[i].down &&
-                 r.inputs[i].button == 1 && !r.inputs[i].player2;
+                 r.inputs[i].button == 1 && (bool)r.inputs[i].player2 == g_result[i].p2;
         std::printf("[%s] .gdr2 (%d inputs) round-trips through libGDR importData\n", ok ? "PASS" : "FAIL", n);
         if (!ok) fails++;
     }
     // ---- importer: round-trips, conversions, and hostile files ----
     g_result.clear();
-    for (int i = 0; i < 500; ++i) g_result.push_back({i * 5 + 2, i % 2 == 0});
+    for (int i = 0; i < 500; ++i) g_result.push_back({i * 5 + 2, i % 2 == 0, (i / 2) % 3 == 0});
     auto same = [&](macroimport::Result const& r) {
         if (!r.error.empty() || r.inputs.size() != g_result.size()) return false;
-        for (size_t i = 0; i < r.inputs.size(); ++i) if (r.inputs[i].tick != g_result[i].tick || r.inputs[i].down != g_result[i].down) return false;
+        for (size_t i = 0; i < r.inputs.size(); ++i) if (r.inputs[i].tick != g_result[i].tick || r.inputs[i].down != g_result[i].down || r.inputs[i].p2 != g_result[i].p2) return false;
         return true;
     };
     auto bytes = [](std::string const& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
@@ -72,8 +72,8 @@ int main(int argc, char** argv) {
     chk(same(macroimport::importMacro(g2)), "import reads back our .gdr2 exactly");
     {
         auto r = macroimport::importMacro(bytes(R"({"framerate":60,"inputs":[{"frame":10,"btn":1,"2p":false,"down":true},{"frame":11,"btn":1,"2p":false,"down":false},{"frame":12,"btn":1,"2p":true,"down":true},{"frame":13,"btn":2,"2p":false,"down":true}]})"));
-        chk(r.error.empty() && r.inputs.size() == 2 && r.inputs[0].tick == 40 && r.inputs[1].tick == 44 && !r.note.empty(),
-            "60 FPS macro converted to 240 TPS; player-2 and left/right inputs skipped with a note");
+        chk(r.error.empty() && r.inputs.size() == 3 && r.inputs[0].tick == 40 && r.inputs[1].tick == 44 && r.inputs[2].tick == 48 && r.inputs[2].p2 && !r.note.empty(),
+            "60 FPS macro converted to 240 TPS; player-2 inputs kept, left/right skipped with a note");
     }
     {
         auto r = macroimport::importMacro(bytes(R"({"inputs":[{"frame":5,"down":true},{"frame":6,"down":true},{"frame":9,"down":false}]})"));

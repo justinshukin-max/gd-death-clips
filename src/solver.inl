@@ -18,7 +18,9 @@ static void restoreExtra(SafeExtra const& e);
 struct Input {
     int tick;
     bool down;
+    bool p2 = false;    // 2-player levels: the input is for player 2
 };
+static bool g_twoPlayer = false;   // the level is a 2-player level (separate controls)
 
 // CTX_AIRTAP: modes where a tap in mid-air does something (UFO flap, swing flip)
 enum CtxFlags : uint8_t { CTX_GROUND = 1, CTX_RING = 2, CTX_HOLDMODE = 4, CTX_ROBOT = 8, CTX_VALID = 16, CTX_AIRTAP = 32 };
@@ -37,7 +39,8 @@ struct SimJob {
     bool active = false;
     std::vector<Input> inputs;
     size_t next = 0;
-    bool held = false, dead = false, won = false;
+    bool held = false, held2 = false, dead = false, won = false;
+    bool deadP2 = false;       // 2-player levels: player 2 was the one that died
     int deathTick = 0;
     bool makeSafe = true;
     int lastBegin = INT_MIN;   // last tick passed to solverTickBegin
@@ -64,9 +67,15 @@ struct SearchFrame {
     std::vector<char> robust;   // per candidate: still survives when shifted +-margin
     int checkCi = -1;           // candidate whose safety margin is being checked
     int checkStep = 0;
+    bool deathP2 = false;
+    bool otherTried = false;    // 2-player: re-opened with the other player's inputs
     int widen = 0;              // times this decision was re-opened with a wider search
 };
-static int g_widenLevel = 0;    // used by buildCandidates: 0 normal, 1-2 wider
+static int g_widenLevel = 0;
+static bool g_lastDeathP2 = false;   // which player died in the attempt being searched from    // used by buildCandidates: 0 normal, 1-2 wider
+static bool g_includeOther = false;  // 2-player: also the other player's inputs (when the first scan found nothing)
+static bool g_mergeInputs = true;
+static int g_otherPass = 2;   // 2-player: also try the other player's inputs (2) or not (1)
 
 enum class Phase { Idle, Loading, Solving, Done, Failed };
 
@@ -119,10 +128,10 @@ static double now() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-static uint64_t mixInput(uint64_t h, Input const& i) { h ^= uint64_t(i.tick) * 2 + i.down; return h * 1099511628211ull; }
+static uint64_t mixInput(uint64_t h, Input const& i) { h ^= uint64_t(i.tick) * 4 + i.down + 2 * i.p2; return h * 1099511628211ull; }
 static uint64_t hashInputs(std::vector<Input> const& v) {
     uint64_t h = 1469598103934665603ull;
-    for (auto& i : v) { h ^= uint64_t(i.tick) * 2 + i.down; h *= 1099511628211ull; }
+    for (auto& i : v) h = mixInput(h, i);
     return h;
 }
 
@@ -198,9 +207,9 @@ static void pushSafe(int tick) {
     if (!mirrorOk()) abandonSafePoints("placing a checkpoint didn't behave as expected");
 }
 
-static bool heldAfter(std::vector<Input> const& in, int tick) {
+static bool heldAfter(std::vector<Input> const& in, int tick, bool p2 = false) {
     bool h = false;
-    for (auto& i : in) { if (i.tick > tick) break; h = i.down; }
+    for (auto& i : in) { if (i.tick > tick) break; if (i.p2 == p2) h = i.down; }
     return h;
 }
 
@@ -212,27 +221,37 @@ static int ctxClass(uint8_t c) {
     return 4;
 }
 
-static void recordCtx(int tick) {
-    if (tick < 0) return;
-    if ((size_t)tick >= g_ctx.size()) g_ctx.resize(tick + 2048, 0);
-    auto p = g_pl->m_player1;
+static std::vector<uint8_t> g_ctx2;   // same as g_ctx, for player 2 in 2-player levels
+static uint8_t playerCtx(PlayerObject* p) {
     uint8_t f = CTX_VALID;
+    if (!p) return f;
     if (p->m_isOnGround) f |= CTX_GROUND;
     if (p->m_touchingRings && p->m_touchingRings->count() > 0) f |= CTX_RING;
     if (p->m_isShip || p->m_isDart) f |= CTX_HOLDMODE;
     if (p->m_isRobot) f |= CTX_ROBOT;
     if (p->m_isBird || p->m_isSwing) f |= CTX_AIRTAP;
-    g_ctx[tick] = f;
+    return f;
+}
+static void recordCtx(int tick) {
+    if (tick < 0) return;
+    if ((size_t)tick >= g_ctx.size()) g_ctx.resize(tick + 2048, 0);
+    auto p = g_pl->m_player1;
+    g_ctx[tick] = playerCtx(p);
+    if (g_twoPlayer) {
+        if ((size_t)tick >= g_ctx2.size()) g_ctx2.resize(tick + 2048, 0);
+        g_ctx2[tick] = playerCtx(g_pl->m_player2);
+    }
     if ((size_t)tick >= g_modeAt.size()) g_modeAt.resize(tick + 2048, 0);
     g_modeAt[tick] = 1 + (p->m_isShip ? 1 : p->m_isBall ? 2 : p->m_isBird ? 3 : p->m_isDart ? 4 :
                           p->m_isRobot ? 5 : p->m_isSpider ? 6 : p->m_isSwing ? 7 : 0);
 }
 
-static void click(bool down) {
+static void click(bool down, bool p2 = false) {
+    p2 = p2 && g_twoPlayer;
     g_internalClick = true;
-    g_pl->GJBaseGameLayer::handleButton(down, 1, true);
+    g_pl->GJBaseGameLayer::handleButton(down, 1, !p2);
     g_internalClick = false;
-    g_job.held = down;
+    (p2 ? g_job.held2 : g_job.held) = down;
 }
 
 // ---------------------------------------------------------------------------
@@ -241,6 +260,7 @@ static void click(bool down) {
 static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
     (void)changeTick; (void)makeSafe;
     if (g_job.held) click(false);
+    if (g_job.held2) click(false, true);
     g_job = SimJob{};
     g_job.active = true;
     g_job.inputs = std::move(inputs);
@@ -275,6 +295,7 @@ static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
                 g_job.lastBegin = sp.applied;
                 g_job.appliedHash = sp.prefixHash;
                 if (heldAfter(g_job.inputs, sp.applied)) click(true);
+                if (g_twoPlayer && heldAfter(g_job.inputs, sp.applied, true)) click(true, true);
                 return;
             }
             abandonSafePoints(fmt::format("checkpoint reload landed on tick {} instead of {}", t, sp.tick));
@@ -283,7 +304,7 @@ static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
         } else {
             g_pl->resetLevel();                 // no checkpoints: GD respawns at the start
             g_job.next = 0;
-            g_job.held = false;
+            g_job.held = g_job.held2 = false;
             return;
         }
     }
@@ -292,7 +313,7 @@ static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
     setPractice(false);
     g_pl->resetLevel();
     g_job.next = 0;
-    g_job.held = false;
+    g_job.held = g_job.held2 = false;
 }
 
 static void finish(Phase p, std::string msg) {
@@ -308,8 +329,13 @@ static std::vector<Candidate> buildCandidates(int death) {
     static constexpr int WIDEN_BACK[3] = {1, 3, 6};
     int back = (int)setting<int64_t>("search-back") * WIDEN_BACK[std::clamp(g_widenLevel, 0, 2)];
     int from = std::max(lo, death - back);
-    bool held = !g_T.empty() && g_T.back().down;
-    auto ctxAt = [&](int t) -> uint8_t { return (t >= 0 && (size_t)t < g_ctx.size()) ? g_ctx[t] : 0; };
+    // 2-player levels: inputs for the player that died come first, the other player's
+    // inputs are tried too (its position can cause the death, e.g. a shared obstacle)
+    bool diedP2 = g_twoPlayer && g_lastDeathP2;
+    bool held = false;
+    std::vector<uint8_t> const* ctxv = &g_ctx;
+    bool curP2 = false;
+    auto ctxAt = [&](int t) -> uint8_t { return (t >= 0 && (size_t)t < ctxv->size()) ? (*ctxv)[t] : 0; };
 
     std::vector<std::pair<long, Candidate>> scored;
     auto add = [&](long base, int t, std::vector<Input> in, uint8_t c) {
@@ -317,7 +343,22 @@ static std::vector<Candidate> buildCandidates(int death) {
         int off = death - t;
         auto it = g_offsetWins[cls].find(off);
         long bonus = it == g_offsetWins[cls].end() ? 0 : std::min(it->second, 50) * (long)setting<int64_t>("learn-weight");
-        scored.push_back({base - bonus, Candidate{std::move(in), cls, off}});
+        for (auto& i : in) i.p2 = curP2;
+        if (g_twoPlayer && curP2 != diedP2) base += 1000000L;  // the other player: last resort
+        Candidate cand{std::move(in), cls, off};
+        // 2-player: each player's inputs are independent, so a new input for one player
+        // may go before the other player's latest inputs: merge it in, in tick order.
+        if (g_mergeInputs && !g_T.empty() && cand.add.front().tick <= g_T.back().tick) {
+            size_t j = 0;
+            while (j < g_T.size() && g_T[j].tick <= cand.add.front().tick) ++j;
+            std::vector<Input> rest(g_T.begin() + j, g_T.end());
+            std::vector<Input> merged;
+            std::merge(cand.add.begin(), cand.add.end(), rest.begin(), rest.end(), std::back_inserter(merged),
+                       [](Input const& a, Input const& b) { return a.tick < b.tick; });
+            cand.keep = (int)j;
+            cand.add = std::move(merged);
+        }
+        scored.push_back({base - bonus, std::move(cand)});
     };
 
     // Try timings from the middle of the usual window outward (not the last
@@ -338,7 +379,14 @@ static std::vector<Candidate> buildCandidates(int death) {
     }
     auto centered = [&](uint8_t c, int dist) { return center ? std::abs(dist - pref[ctxClass(c)]) : dist; };
 
-    for (int t = death - 1; t >= from; --t) {
+    for (int pass = 0; pass < (g_twoPlayer && g_includeOther ? 2 : 1); ++pass) {
+    curP2 = g_twoPlayer && (pass == 0 ? diedP2 : !diedP2);
+    ctxv = curP2 ? &g_ctx2 : &g_ctx;
+    held = false;
+    int loP = 1;
+    for (auto& i : g_T) if (i.p2 == curP2) { held = i.down; loP = i.tick + 1; }
+    int fromP = g_twoPlayer ? std::max(loP, death - back) : from;
+    for (int t = death - 1; t >= fromP; --t) {
         uint8_t c = ctxAt(t);
         int dist = centered(c, death - t);
         if (held) { add(((c & CTX_HOLDMODE) ? 0 : 1) * 100000L + dist, t, {{t, false}}, c); continue; }
@@ -356,6 +404,8 @@ static std::vector<Candidate> buildCandidates(int death) {
         // hold: on an orb this is as important as a tap (dash orbs need a hold)
         add(((c & CTX_RING) ? 0 : useful ? 2 : 4) * 100000L + dist + ((c & CTX_RING) ? 1 : 0), t, {{t, true}}, c);
     }
+    }
+    curP2 = false;
     // Portal awareness: a death soon after a game-mode change is usually caused by how
     // the player entered it (height/speed coming out of the previous mode). Focus on the
     // inputs just before the portal: re-time them with bigger shifts, and try inserting
@@ -376,7 +426,7 @@ static std::vector<Candidate> buildCandidates(int death) {
                     int nt = g_T[j].tick + d;
                     if (nt <= prevT || nt >= nextT) continue;
                     Candidate c; c.keep = j;
-                    c.add.push_back({nt, g_T[j].down});
+                    c.add.push_back({nt, g_T[j].down, g_T[j].p2});
                     for (int k = j + 1; k < n2; ++k) c.add.push_back(g_T[k]);
                     c.cls = 4; c.offset = 2000 + d;
                     scored.push_back({300000L + std::abs(d) * 50L + std::abs(T - g_T[j].tick), std::move(c)});
@@ -385,7 +435,7 @@ static std::vector<Candidate> buildCandidates(int death) {
             // insert a short press (blip) before the portal where the button is up
             for (int u = std::max(1, T - 60); u <= T; u += 3) {
                 size_t j = 0; bool held2 = false;
-                while (j < g_T.size() && g_T[j].tick <= u) { held2 = g_T[j].down; ++j; }
+                while (j < g_T.size() && g_T[j].tick <= u) { if (!g_T[j].p2) held2 = g_T[j].down; ++j; }
                 if (held2) continue;
                 int nextT = j < g_T.size() ? g_T[j].tick : death;
                 for (int len : {2, 5, 9}) {
@@ -411,7 +461,7 @@ static std::vector<Candidate> buildCandidates(int death) {
     if (g_widenLevel > 0) {
         for (int j = std::max(0, n - repairDepth); j < n; ++j) {
             if (!g_T[j].down) continue;
-            int skip = (j + 1 < n && !g_T[j + 1].down) ? 2 : 1;      // press + its release
+            int skip = (j + 1 < n && !g_T[j + 1].down && g_T[j + 1].p2 == g_T[j].p2) ? 2 : 1;      // press + its release
             Candidate c; c.keep = j;
             for (int k = j + skip; k < n; ++k) c.add.push_back(g_T[k]);
             if (c.add.empty()) c.add.push_back({std::max(j > 0 ? g_T[j - 1].tick + 1 : 1, death - 1), false});
@@ -427,7 +477,7 @@ static std::vector<Candidate> buildCandidates(int death) {
             if (nt <= prevT || nt >= nextT) continue;
             Candidate c;
             c.keep = j;
-            c.add.push_back({nt, g_T[j].down});
+            c.add.push_back({nt, g_T[j].down, g_T[j].p2});
             for (int k = j + 1; k < n; ++k) c.add.push_back(g_T[k]);
             c.cls = 4; c.offset = 1000 + (n - j) * 100 + d;
             scored.push_back({250000L + (n - j) * 1000L + std::abs(d), std::move(c)});
@@ -540,6 +590,19 @@ static void tryNext() {
             f.strongFound = 0;
             continue;
         }
+        // 2-player: before giving up, also try inputs for the player that didn't die
+        // (its position can matter too). Options already tried are skipped instantly.
+        if (g_twoPlayer && !f.otherTried) {
+            f.otherTried = true;
+            g_includeOther = true; g_lastDeathP2 = f.deathP2;
+            std::vector<Input> saveT = g_T;
+            g_T = f.base;
+            f.cands = buildCandidates(f.death);
+            g_T = saveT;
+            g_includeOther = false;
+            f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.robust.clear();
+            continue;
+        }
         // Nothing here got past the death: before giving up on this decision, look
         // again with a wider net (further back, more re-timings, dropping inputs).
         if (f.widen < 2 && setting<bool>("widen-when-stuck") && g_sims - g_simsAtBest >= g_stuckSims) {
@@ -547,6 +610,7 @@ static void tryNext() {
             g_widenLevel = f.widen;
             std::vector<Input> saveT = g_T;
             g_T = f.base;
+            g_lastDeathP2 = f.deathP2;
             f.cands = buildCandidates(f.death);
             g_T = saveT;
             g_widenLevel = 0;
@@ -581,6 +645,7 @@ static void pushFrame(int death) {
     f.death = death;
     f.committedBefore = g_T.size();
     f.base = g_T;
+    f.deathP2 = g_lastDeathP2 = g_job.deadP2;
     f.cands = buildCandidates(death);
     g_stack.push_back(std::move(f));
     tryNext();
@@ -782,7 +847,8 @@ static void solverTickBegin(int tick) {
     auto& in = g_job.inputs;
     while (g_job.next < in.size() && in[g_job.next].tick <= tick) {
         g_job.appliedHash = mixInput(g_job.appliedHash, in[g_job.next]);
-        click(in[g_job.next++].down);
+        auto const& ip = in[g_job.next++];
+        click(ip.down, ip.p2);
     }
 }
 
@@ -790,11 +856,11 @@ static void solverTickBegin(int tick) {
 static void solverTickEnd(int tick) {
     recordCtx(tick);
     int interval = (int)setting<int64_t>("safe-interval");
-    if (!g_job.dead && g_job.makeSafe && g_useSafe && !g_job.held && interval > 0 && tick % interval == 0 &&
+    if (!g_job.dead && g_job.makeSafe && g_useSafe && !g_job.held && !g_job.held2 && interval > 0 && tick % interval == 0 &&
         (g_safe.empty() || g_safe.back().tick < tick))
         g_wantSafeAt = tick;
 }
 
-static void solverPlayerDied(int tick) {
-    if (g_job.active && !g_job.dead) { g_job.dead = true; g_job.deathTick = tick; }
+static void solverPlayerDied(int tick, bool p2) {
+    if (g_job.active && !g_job.dead) { g_job.dead = true; g_job.deathTick = tick; g_job.deadP2 = p2; }
 }

@@ -20,8 +20,8 @@ static std::string exportJson() {
         "\"ldm\": false,\n\"platformer\": false,\n\"framerate\": 240.0,\n\"duration\": {:.3f},\n\"inputs\": [\n",
         levelID(), jsonEscape(levelName()), g_result.empty() ? 0.0 : g_result.back().tick / 240.0);
     for (size_t i = 0; i < g_result.size(); ++i)
-        s += fmt::format("  {{\"frame\": {}, \"btn\": 1, \"2p\": false, \"down\": {}}}{}\n",
-            g_result[i].tick, g_result[i].down ? "true" : "false", i + 1 < g_result.size() ? "," : "");
+        s += fmt::format("  {{\"frame\": {}, \"btn\": 1, \"2p\": {}, \"down\": {}}}{}\n",
+            g_result[i].tick, g_result[i].p2 ? "true" : "false", g_result[i].down ? "true" : "false", i + 1 < g_result.size() ? "," : "");
     return s + "]\n}\n";
 }
 
@@ -65,7 +65,7 @@ static std::vector<uint8_t> exportGdr1() {
         m.map(4);
         m.str("frame"); m.integer(i.tick);
         m.str("btn"); m.integer(1);
-        m.str("2p"); m.boolean(false);
+        m.str("2p"); m.boolean(i.p2);
         m.str("down"); m.boolean(i.down);
     }
     return m.b;
@@ -84,7 +84,7 @@ static std::optional<std::vector<uint8_t>> exportGdr2() {
     r.framerate = 240.0;
     r.levelInfo.id = (uint32_t)levelID();
     r.levelInfo.name = levelName();
-    for (auto& i : g_result) r.inputs.push_back(gdr::Input<>((uint64_t)i.tick, 1, false, i.down));
+    for (auto& i : g_result) r.inputs.push_back(gdr::Input<>((uint64_t)i.tick, 1, i.p2, i.down));
     auto res = r.exportData();
     if (res.isErr()) return std::nullopt;
     return res.unwrap();
