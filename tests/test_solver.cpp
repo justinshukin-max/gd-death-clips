@@ -40,6 +40,9 @@ template <class T> static T setting(char const* k) {
         return S_safe;
     }
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);
+    if (key == "keep-distance") return (T)envOr("KEEP", 6);
+    if (key == "comfort-distance") return (T)envOr("COMFORT", 12);
+    if (key == "clean-choices") return (T)envOr("CLEAN", 3);
     if (key == "safety-margin") return (T)envOr("MARGIN", 0);
     if (key == "polish-replays") return (T)envOr("POLISH", 600);
     if (key == "portal-window") return (T)envOr("PORTAL", 0);
@@ -80,7 +83,7 @@ struct PlayerObject {
 };
 struct GameState { int m_currentProgress = 0; };
 
-enum Mode { CUBE, SHIP, ROBOT };
+enum Mode { CUBE, SHIP, ROBOT, WAVE };
 struct Level {
     int length = 1000;
     std::vector<std::pair<int, Mode>> modes;       // (startX, mode), sorted
@@ -107,6 +110,8 @@ struct GJBaseGameLayer {
 };
 
 static void solverPlayerDied(int tick, bool p2);
+static void solverClearance(int tick, float d, bool p2);
+static bool isSolverLayer(void const* pl);
 static bool solverActive();
 static void solverTickBegin(int tick);
 static void solverTickEnd(int tick);
@@ -185,10 +190,11 @@ struct PlayLayer : GJBaseGameLayer {
 
     void physics() {
         Mode m = modeAt(x);
-        p1.m_isShip = m == SHIP; p1.m_isRobot = m == ROBOT;
+        p1.m_isShip = m == SHIP; p1.m_isRobot = m == ROBOT; p1.m_isDart = m == WAVE;
         bool pressEdge = holding && !prevHolding;
         if (pressEdge && onOrb(x) && !ringUsed && m != SHIP) { vy = 13; ringUsed = true; p1.m_isOnGround = false; }
         else if (m == SHIP) { vy = std::clamp(vy + (holding ? 1 : -1), -6, 6); }
+        else if (m == WAVE) { vy = holding ? 2 : -2; }
         else if (m == ROBOT) {
             if (p1.m_isOnGround && holding && pressEdge) { vy = 7; robotHold = 0; p1.m_isOnGround = false; }
             else if (holding && robotHold < 12 && !p1.m_isOnGround) { vy = 7; robotHold++; }
@@ -206,7 +212,8 @@ struct PlayLayer : GJBaseGameLayer {
         y += vy;
         bool pit = inPit(x);
         if (!pit && y <= 0) { y = 0; vy = 0; p1.m_isOnGround = true; } else if (y > 0 || pit) p1.m_isOnGround = false;
-        if (m == SHIP && y > 120) { y = 120; vy = 0; }
+        if ((m == SHIP || m == WAVE) && y > 120) { y = 120; vy = 0; }
+        if (isSolverLayer(this)) solverClearance(m_gameState.m_currentProgress, clearance(), false);
         // rings touching flag for context
         rings.n = (onOrb(x) && !ringUsed) ? 1 : 0;
         p1.m_touchingRings = &rings;
@@ -224,6 +231,13 @@ struct PlayLayer : GJBaseGameLayer {
         }
         if (x >= lvl.length) m_levelEndAnimationStarted = true;
     }
+    // distance to the nearest hazard (spikes near x, corridor walls)
+    float clearance() const {
+        float d = 1e9f;
+        for (int dx = -4; dx <= 4; ++dx) if (auto it = lvl.spikes.find(x + dx); it != lvl.spikes.end()) d = std::min(d, (float)(y - it->second));
+        for (auto [a, b, f, c] : lvl.corridors) if (x >= a - 4 && x < b + 4) d = std::min(d, (float)std::min(y - f, c - y));
+        return std::max(d, 0.f);
+    }
     void processCommands();
     void update(float dt) {
         int n = (int)std::lround(dt * 240.f);
@@ -235,6 +249,7 @@ struct PlayLayer : GJBaseGameLayer {
 static void solverMute(bool) {}
 struct SafeExtra { int itemCount = 0; };
 #include "../src/solver.inl"
+static bool isSolverLayer(void const* pl) { return g_pl == pl; }
 static void captureExtra(SafeExtra& e) { e.itemCount = g_pl->itemCount; }
 static void restoreExtra(SafeExtra const& e) { g_pl->itemCount = e.itemCount; }
 
@@ -309,7 +324,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
     g_twoPlayer = lvl.twoPlayer; g_otherPass = envOr("OTHER", 2); g_mergeInputs = envOr("MERGE", 1) != 0;
-    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softMargin.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -439,6 +454,52 @@ static int hard(int count, int tight) {
     return solved;
 }
 
+// How clean a macro is: share of ticks near hazards where the player is within 3
+// units (scraping), and the average distance while near hazards.
+struct Clean { double scrape = 0, avg = 0; };
+static Clean cleanness(Level const& lvl, std::vector<Input> const& macro) {
+    PlayLayer pl; pl.lvl = lvl; pl.fullReset();
+    PlayLayer* saved = g_pl; g_pl = nullptr;
+    size_t next = 0; long long near = 0, scr = 0; double sum = 0;
+    for (int guard = 0; guard < lvl.length * 4 && !pl.m_levelEndAnimationStarted; ++guard) {
+        int tick = pl.m_gameState.m_currentProgress;
+        while (next < macro.size() && macro[next].tick <= tick) { auto& m = macro[next++]; pl.handleButton(m.down, 1, !m.p2); }
+        pl.physics(); pl.m_gameState.m_currentProgress++;
+        float c = pl.clearance();
+        if (c < 40) { near++; sum += c; if (c < 3) scr++; }
+    }
+    g_pl = saved;
+    return {near ? (double)scr / near : 0, near ? sum / near : 40};
+}
+
+// Roomy ship/wave corridors and cube spikes: a human-looking macro keeps away from
+// the walls and spikes instead of scraping them.
+static int cleanBench(int count) {
+    std::mt19937 rng(777);
+    int solved = 0, fails = 0; long long sims = 0, inputs = 0; double scrape = 0, avg = 0;
+    for (int n = 0; n < count; ++n) {
+        S_safe = true; S["max-sims"] = 60000;
+        Level L; L.length = 1300; L.modes.push_back({0, CUBE});
+        for (int x = 80; x < 300; x += 50 + rng() % 40) L.spikes[x] = 10 + rng() % 25;
+        L.modes.push_back({340, SHIP});
+        for (int a = 370; a < 600; a += 60) { int f = rng() % 40; L.corridors.push_back({a, a + 60, f, f + 45 + (int)(rng() % 30)}); }
+        L.modes.push_back({660, WAVE});
+        for (int a = 690; a < 970; a += 50) { int f = rng() % 40; L.corridors.push_back({a, a + 50, f, f + 40 + (int)(rng() % 30)}); }
+        L.modes.push_back({1020, CUBE});
+        for (int x = 1080; x < 1260; x += 50 + rng() % 40) L.spikes[x] = 10 + rng() % 25;
+        g_timeLimit = 20; Outcome o = runSolve(L); g_timeLimit = 120;
+        if (getenv("CDEBUG")) std::printf("level %d: phase %d best %d%% %s\n", n, (int)o.phase, g_bestPercent, o.msg.c_str());
+        if (o.phase == Phase::Done) {
+            if (!o.replayOk) { fails++; continue; }
+            solved++; sims += o.sims; inputs += (long long)g_lastResult.size();
+            auto c = cleanness(L, g_lastResult); scrape += c.scrape; avg += c.avg;
+        }
+    }
+    std::printf("clean: %d levels, %d solved, avg %lld sims, %lld inputs | scraping %.1f%% of near-hazard ticks, avg distance %.1f | %d failure(s)\n",
+        count, solved, solved ? sims / solved : 0, solved ? inputs / solved : 0, solved ? 100 * scrape / solved : 0.0, solved ? avg / solved : 0.0, fails);
+    return fails;
+}
+
 static int fuzz(int count) {
     std::mt19937 rng(777);
     int fails = 0, solved = 0, slow = 0; long long solvedSims = 0, solvedTicks = 0; double rob = 0;
@@ -496,6 +557,7 @@ static int duo(int count) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "hard") { int c = argc > 2 ? std::atoi(argv[2]) : 40; int r1 = hard(c, 6), r2 = hard(c, 3); return (r1 < 0 || r2 < 0) ? 1 : 0; }
+    if (argc > 1 && std::string(argv[1]) == "clean") return cleanBench(argc > 2 ? std::atoi(argv[2]) : 40) ? 1 : 0;
     if (argc > 1 && std::string(argv[1]) == "duo") return duo(argc > 2 ? std::atoi(argv[2]) : 40) ? 1 : 0;
     if (argc > 1 && std::string(argv[1]) == "fuzz") return fuzz(argc > 2 ? std::atoi(argv[2]) : 60) ? 1 : 0;
     int failures = 0;

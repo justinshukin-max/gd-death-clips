@@ -161,7 +161,7 @@ static void beginSolving() {
     if (g_pl->m_isPlatformer) { finish(Phase::Failed, "Platformer levels aren't supported."); return; }
     g_sims = 0; g_simsAtBest = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
-    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softMargin.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -317,6 +317,40 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
         // the macro is in control during playback
         if (g_play && static_cast<GJBaseGameLayer*>(g_play) == this && !g_internalClick) return;
         GJBaseGameLayer::handleButton(down, button, p1);
+    }
+    // While solving: after GD checks the player against nearby objects, measure how
+    // close the player came to any hazard (spikes, saws...) so the solver can keep
+    // its distance instead of scraping past everything.
+    void collisionCheckObjects(PlayerObject* player, std::vector<GameObject*>* objects, int count, float dt) {
+        GJBaseGameLayer::collisionCheckObjects(player, objects, count, dt);
+        if (!g_stepping || !g_pl || static_cast<GJBaseGameLayer*>(g_pl) != this || !solverActive()) return;
+        if (!player || !objects || (player != m_player1 && player != m_player2)) return;
+        cocos2d::CCRect pr = player->getObjectRect();
+        float best = 1e9f;
+        int n = std::min<int>(count, (int)objects->size());
+        for (int i = 0; i < n; ++i) {
+            GameObject* o = (*objects)[i];
+            if (!o) continue;
+            auto t = o->m_objectType;
+            if (t != GameObjectType::Hazard && t != GameObjectType::AnimatedHazard) continue;
+            if (o->m_isNoTouch || o->m_isGroupDisabled || o->m_isDisabled) continue;
+            cocos2d::CCRect r = o->getObjectRect();
+            float d;
+            if (o->m_objectRadius > 0) {   // round hitbox (saws): distance to the circle
+                float rad = std::min(r.size.width, r.size.height) / 2.f;
+                float cx = r.getMidX(), cy = r.getMidY();
+                float dx = std::max({0.f, pr.getMinX() - cx, cx - pr.getMaxX()});
+                float dy = std::max({0.f, pr.getMinY() - cy, cy - pr.getMaxY()});
+                d = std::max(0.f, std::sqrt(dx * dx + dy * dy) - rad);
+            } else {
+                float dx = std::max({0.f, r.getMinX() - pr.getMaxX(), pr.getMinX() - r.getMaxX()});
+                float dy = std::max({0.f, r.getMinY() - pr.getMaxY(), pr.getMinY() - r.getMaxY()});
+                if (dx > 90.f || dy > 90.f) continue;
+                d = std::sqrt(dx * dx + dy * dy);
+            }
+            if (d < best) best = d;
+        }
+        if (best < 1e8f) solverClearance((int)m_gameState.m_currentProgress, best, player == m_player2);
     }
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         bool sim = g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && solverActive();

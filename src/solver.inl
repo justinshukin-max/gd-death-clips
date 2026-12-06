@@ -45,6 +45,10 @@ struct SimJob {
     bool makeSafe = true;
     int lastBegin = INT_MIN;   // last tick passed to solverTickBegin
     uint64_t appliedHash = 1469598103934665603ull;   // fingerprint of inputs[0..next)
+    // closest the player got to a hazard between clearFrom and clearTo (game units)
+    int clearFrom = INT_MAX, clearTo = INT_MIN;
+    float minClear = 1e9f;
+    bool softDeath = false;    // "died" by getting closer to a hazard than the kept distance
 };
 
 // keep < 0: keep all committed inputs and append `add`.
@@ -67,8 +71,10 @@ struct SearchFrame {
     std::vector<char> robust;   // per candidate: still survives when shifted +-margin
     int checkCi = -1;           // candidate whose safety margin is being checked
     int checkStep = 0;
+    int firstStrongIdx = -1;     // scan position of the first option that worked
     bool deathP2 = false;
     bool otherTried = false;    // 2-player: re-opened with the other player's inputs
+    bool softDeath = false;     // the death that opened this decision was a kept-distance one
     int widen = 0;              // times this decision was re-opened with a wider search
 };
 static int g_widenLevel = 0;
@@ -519,7 +525,36 @@ static std::vector<Input> candidateInputs(SearchFrame const& f, Candidate const&
 static void startCandidate(SearchFrame& f, size_t ci) {
     auto test = candidateInputs(f, f.cands[ci]);
     g_testing = true;
-    startSim(std::move(test), f.cands[ci].add.front().tick, true);
+    int from = f.cands[ci].add.front().tick;
+    startSim(std::move(test), from, true);
+    // measure how close it comes to hazards from the new input until the end of the lookahead
+    g_job.clearFrom = from;
+    g_job.clearTo = f.death + (int)setting<int64_t>("lookahead");
+}
+
+// Kept distance: while searching, getting closer than this to a hazard counts as a
+// death, so the solver corrects early (centred ship/wave, clean jumps) instead of
+// only reacting at the last frame. Where that's impossible the distance for that
+// stretch of the level is halved, down to 0 (= real hitboxes only).
+static constexpr int SOFT_REGION = 64;
+static std::vector<float> g_softMargin;
+static float& softMarginAt(int tick) {
+    size_t r = (size_t)std::max(0, tick) / SOFT_REGION;
+    if (r >= g_softMargin.size()) g_softMargin.resize(r + 64, (float)setting<int64_t>("keep-distance"));
+    return g_softMargin[r];
+}
+static long long g_relaxes = 0;
+
+// Called by the game's collision pass (and the test level) with the distance from the
+// player to the nearest hazard this tick.
+static void solverClearance(int tick, float d, bool p2) {
+    if (!g_job.active || g_job.dead) return;
+    if (!g_verifying && d < softMarginAt(tick)) {
+        g_job.dead = true; g_job.deathTick = tick; g_job.deadP2 = p2 && g_twoPlayer; g_job.softDeath = true;
+        return;
+    }
+    if (tick < g_job.clearFrom || tick > g_job.clearTo) return;
+    if (d < g_job.minClear) g_job.minClear = d;
 }
 
 // A copy of candidate ci with its new inputs shifted by d ticks (for the safety
@@ -587,8 +622,25 @@ static void tryNext() {
         }
         if (f.idx < f.cands.size()) {     // ranked options used up: keep scanning where we stopped
             f.fallback = false;
-            f.strongFound = 0;
+            f.strongFound = 0; f.firstStrongIdx = -1;
             continue;
+        }
+        // Nothing keeps the distance here: allow closer passes in this stretch and
+        // try the same options again (earlier "mistakes" may be fine now).
+        if (f.softDeath) {
+            int look = (int)setting<int64_t>("lookahead");
+            float& m = softMarginAt(f.death);
+            if (m > 0) {
+                m = m >= 2 ? m / 2 : 0;
+                float& m2 = softMarginAt(f.death + look);   // the options may get close a bit later
+                m2 = std::min(m2, m);
+                if (m == 0) f.softDeath = false;
+                g_failed.clear();
+                g_lastSim.valid = false;
+                f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.firstStrongIdx = -1; f.robust.clear();
+                g_relaxes++;
+                continue;
+            }
         }
         // 2-player: before giving up, also try inputs for the player that didn't die
         // (its position can matter too). Options already tried are skipped instantly.
@@ -600,7 +652,7 @@ static void tryNext() {
             f.cands = buildCandidates(f.death);
             g_T = saveT;
             g_includeOther = false;
-            f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.robust.clear();
+            f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.firstStrongIdx = -1; f.robust.clear();
             continue;
         }
         // Nothing here got past the death: before giving up on this decision, look
@@ -614,7 +666,7 @@ static void tryNext() {
             f.cands = buildCandidates(f.death);
             g_T = saveT;
             g_widenLevel = 0;
-            f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.robust.clear();
+            f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.firstStrongIdx = -1; f.robust.clear();
             g_widens++;
             continue;
         }
@@ -646,6 +698,7 @@ static void pushFrame(int death) {
     f.committedBefore = g_T.size();
     f.base = g_T;
     f.deathP2 = g_lastDeathP2 = g_job.deadP2;
+    f.softDeath = g_job.softDeath;
     f.cands = buildCandidates(death);
     g_stack.push_back(std::move(f));
     tryNext();
@@ -770,7 +823,11 @@ static void onSimDone() {
             // options, then continue with the one that survives longest (others
             // stay ranked as backups). Avoids greedy traps where an early choice
             // "works" but leaves the player in a bad state for what follows.
-            if (improved) f.partial.push_back({g_job.won ? INT_MAX : g_job.deathTick, ci});
+            // Working options are ranked by how far they stay from hazards (clean,
+            // not hugging spikes), the rest by how far they got.
+            float comfort = (float)setting<int64_t>("comfort-distance");
+            int clearScore = (int)(std::clamp(g_job.minClear, 0.f, std::max(comfort, 0.f)) * 100.f);
+            if (improved) f.partial.push_back({g_job.won ? INT_MAX : strong ? 1000000000 + clearScore : g_job.deathTick, ci});
             else g_failed.insert(hashInputs(g_job.inputs));
             // Safety margin: before counting it as working, check it still works a few
             // frames earlier and later, so the macro isn't frame-perfect everywhere.
@@ -781,10 +838,21 @@ static void onSimDone() {
             }
         }
         if (!f.fallback) {
-            if (strong) { f.strongFound++; g_strongEvents++; g_scanToStrong += (long long)f.idx + 1; }
+            bool comfy = false;
+            if (strong) {
+                f.strongFound++; g_strongEvents++; g_scanToStrong += (long long)f.idx + 1;
+                if (f.firstStrongIdx < 0) f.firstStrongIdx = (int)f.idx;
+                comfy = g_job.minClear >= (float)setting<int64_t>("comfort-distance");
+            }
             f.idx++;
-            int want = (int)setting<int64_t>("choices");
-            if (g_job.won || (strong && f.strongFound >= std::max(1, want))) {
+            int want = std::max(1, (int)setting<int64_t>("choices"));
+            int clean = (int)setting<int64_t>("clean-choices");
+            if (clean > 0 && f.firstStrongIdx >= 0) want = std::max(want, clean);
+            // stop collecting when: a win, an option with comfortable room, enough working
+            // options, or a while past the first working one (bounded extra cost)
+            bool enough = f.strongFound >= want || comfy ||
+                          (f.firstStrongIdx >= 0 && (int)f.idx - f.firstStrongIdx > 4 * want + 8);
+            if (g_job.won || (f.strongFound > 0 && enough)) {
                 // enough working options: rank the untried ones, best first
                 rankPartial(f);
                 f.fallback = true;

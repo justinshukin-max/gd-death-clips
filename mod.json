@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.10.0",
+	"version": "v1.11.0",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -111,6 +111,24 @@
 			"name": "Prefer Safe Timings",
 			"description": "Try inputs from the middle of their usual timing window first, so the macro isn't full of last-possible-frame inputs. Edge timings are the last resort.",
 			"default": true
+		},
+		"keep-distance": {
+			"type": "int",
+			"name": "Keep Distance From Hazards",
+			"description": "While solving, getting closer than this (game units, a block is 30) to a spike or saw counts as a death, so the macro stays clean: centred ship and wave, no scraping. Where it's impossible the distance is lowered for that part only. 0 = real hitboxes only.",
+			"default": 6, "min": 0, "max": 20
+		},
+		"comfort-distance": {
+			"type": "int",
+			"name": "Comfortable Distance",
+			"description": "Among options that work, ones that stay at least this far from hazards are taken right away; otherwise the one with the most room is used.",
+			"default": 12, "min": 0, "max": 40
+		},
+		"clean-choices": {
+			"type": "int",
+			"name": "Clean Choices",
+			"description": "How many working options to compare (by distance from hazards) before picking one, when none has comfortable room.",
+			"default": 3, "min": 1, "max": 10
 		},
 		"safety-margin": {
 			"type": "int",
