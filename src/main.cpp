@@ -76,13 +76,20 @@ static Result<std::vector<Input>> macroFromJson(std::string const& str) {
     auto root = parsed.unwrap();
     auto arr = root["inputs"].asArray();
     if (!arr) return Err("No \"inputs\" array (expected a GDR JSON macro)");
+    // Frames are counted at the macro's own framerate: convert them to 240 TPS ticks
+    // (a 60 FPS macro read as 240 TPS would put every input 4x too early).
+    double fps = root["framerate"].asDouble().unwrapOr(0.0);
+    if (fps <= 0) fps = root["fps"].asDouble().unwrapOr(0.0);
+    if (!(fps > 0 && fps < 100000)) fps = 240.0;
+    double scale = 240.0 / fps;
     std::vector<Input> out;
     bool held = false;
     for (auto& v : arr.unwrap()) {
         if (v["2p"].asBool().unwrapOr(false)) continue;
         if (v["btn"].asInt().unwrapOr(1) != 1) continue;
         Input in;
-        in.tick = (int)v["frame"].asInt().unwrapOr(0);
+        double fr = v["frame"].asDouble().unwrapOr(0.0);
+        in.tick = (int)std::llround(fr * scale);
         in.down = v["down"].asBool().unwrapOr(false);
         if (in.down == held) continue; // keep strict press/release alternation
         held = in.down;
@@ -186,6 +193,15 @@ static std::vector<Input> g_aBase;
 static size_t g_aIdx = 0;
 static int g_aDir = -1, g_aDist = 1;
 static bool g_aBasePass = false;
+// Start alignment: bots disagree on where frame 0 is (some count from 1, some have a
+// frame offset setting). Before measuring, the macro is tried shifted by these offsets
+// and the first one that beats the level is used.
+static constexpr int ALIGN_OFFSETS[] = {0, 1, -1, 2, -2, 3, -3, 4, -4, 6, -6, 8, -8};
+static size_t g_alignTry = 0;
+static int g_alignBestOffset = 0, g_alignBestReach = -1, g_alignOffset = 0;
+static bool g_alignOk = false;
+static std::vector<Input> g_aOriginal;
+static bool g_aFinalBase = false;   // re-running the best (non-winning) alignment
 
 static size_t g_pbNext = 0;
 
@@ -390,6 +406,12 @@ static void onSolveSimDone(PlayLayer* pl) {
 }
 
 // ----- precision analyzer -----
+static std::vector<Input> shiftedMacro(std::vector<Input> const& m, int off) {
+    std::vector<Input> v = m;
+    for (auto& i : v) i.tick = std::max(0, i.tick + off);
+    return v;
+}
+
 static bool analyzeStep(PlayLayer* pl) {
     int maxW = (int)setting<int64_t>("max-window");
     while (g_aIdx < g_aBase.size()) {
@@ -421,6 +443,32 @@ static void finishAnalyze(PlayLayer* pl) {
 
 static void onAnalyzeSimDone(PlayLayer* pl) {
     if (g_aBasePass) {
+        int reach = g_job.dead ? g_job.deathTick : INT_MAX;
+        if (!g_aFinalBase && reach > g_alignBestReach) { g_alignBestReach = reach; g_alignBestOffset = ALIGN_OFFSETS[g_alignTry]; }
+        if (g_job.dead && !g_aFinalBase) {
+            clearAllSafe();
+            if (++g_alignTry < std::size(ALIGN_OFFSETS)) {
+                // this alignment doesn't beat the level: try the next start offset
+                g_aBase = shiftedMacro(g_aOriginal, ALIGN_OFFSETS[g_alignTry]);
+            } else {
+                // none does: re-run the one that got furthest (rebuilds its safe points), then measure it
+                g_aFinalBase = true;
+                g_alignOk = false;
+                g_alignOffset = g_alignBestOffset;
+                g_aBase = shiftedMacro(g_aOriginal, g_alignOffset);
+                Notification::create(fmt::format("This macro doesn't beat the level at any start offset (best {:+} ticks). Measuring it anyway.",
+                    g_alignOffset), NotificationIcon::Warning, 5.f)->show();
+            }
+            startSim(pl, g_aBase, INT_MAX, 0, true);
+            return;
+        }
+        if (!g_aFinalBase) {
+            g_alignOk = true;
+            g_alignOffset = ALIGN_OFFSETS[g_alignTry];
+            if (g_alignOffset != 0)
+                Notification::create(fmt::format("Macro start aligned by {:+} tick{} (the bot that made it counts frames differently).",
+                    g_alignOffset, std::abs(g_alignOffset) == 1 ? "" : "s"), NotificationIcon::Info, 4.f)->show();
+        }
         // base run done: safe points along the macro now exist for fast testing
         g_aBasePass = false;
         if (!analyzeStep(pl)) finishAnalyze(pl);
@@ -437,9 +485,11 @@ static void onAnalyzeSimDone(PlayLayer* pl) {
 
 static void beginAnalyze(PlayLayer* pl, std::vector<Input> macro) {
     g_mode = Mode::Analyze;
+    g_aOriginal = macro;
     g_aBase = std::move(macro);
     g_aIdx = 0; g_aDir = -1; g_aDist = 1;
     g_aBasePass = true;
+    g_alignTry = 0; g_alignBestOffset = 0; g_alignBestReach = -1; g_alignOffset = 0; g_alignOk = false; g_aFinalBase = false;
     clearAllSafe();
     startSim(pl, g_aBase, INT_MAX, 0, true);
 }
@@ -483,7 +533,7 @@ static void updatePrecision(PlayLayer* pl) {
     if (!g_precLabel) return;
     auto& in = g_job.inputs;
     int tick = (int)pl->m_gameState.m_currentProgress;
-    while (g_pbNext < in.size() && in[g_pbNext].tick < tick) g_pbNext++;
+    while (g_pbNext < in.size() && in[g_pbNext].tick <= tick) g_pbNext++;   // same rule as playback
     int showIdx = -1;
     if (g_pbNext > 0 && tick - in[g_pbNext - 1].tick < 96) showIdx = (int)g_pbNext - 1;
     else if (g_pbNext < in.size()) showIdx = (int)g_pbNext;
@@ -586,8 +636,11 @@ class $modify(AMBaseLayer, GJBaseGameLayer) {
                 g_verifying ? "verifying 100%..." : "solving...", g_sims, g_bestPercent, g_T.size(), g_safe.size(),
                 g_useSafe ? "" : " (exact mode)"));
         else if (g_mode == Mode::Analyze)
-            setStatus(fmt::format("Precision Counter: measuring input {}/{}  (sims {})",
-                std::min(g_aIdx + 1, g_aBase.size()), g_aBase.size(), g_sims));
+            setStatus(g_aBasePass
+                ? fmt::format("Precision Counter: lining up the macro start (offset {:+} ticks)...  (sims {})",
+                    g_aFinalBase ? g_alignOffset : ALIGN_OFFSETS[std::min(g_alignTry, std::size(ALIGN_OFFSETS) - 1)], g_sims)
+                : fmt::format("Precision Counter: measuring input {}/{}  (start offset {:+})  (sims {})",
+                    std::min(g_aIdx + 1, g_aBase.size()), g_aBase.size(), g_alignOffset, g_sims));
     }
 };
 
