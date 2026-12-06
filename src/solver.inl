@@ -893,7 +893,8 @@ static void onSimDone() {
             }
             // Safety margin: before counting it as working, check it still works a few
             // frames earlier and later, so the macro isn't frame-perfect everywhere.
-            if (strong && !g_job.won && margin > 0) {
+            // (re-timed / merged options can't be shifted this way: they count as normal)
+            if (strong && !g_job.won && margin > 0 && f.cands[ci].keep < 0) {
                 auto v = shiftedVariant(f, ci, -margin);
                 if (!v.empty()) { f.checkCi = (int)ci; f.checkStep = 0; g_testing = true; startSim(std::move(v), 0, true); return; }
                 f.idx++; tryNext(); return;                                        // can't shift: too tight, backup only

@@ -45,7 +45,7 @@ template <class T> static T setting(char const* k) {
     if (key == "keep-distance") return (T)envOr("KEEP", 6);
     if (key == "comfort-distance") return (T)envOr("COMFORT", 12);
     if (key == "clean-choices") return (T)envOr("CLEAN", 1);
-    if (key == "safety-margin") return (T)envOr("MARGIN", 0);
+    if (key == "safety-margin") return (T)envOr("MARGIN", 1);
     if (key == "polish-replays") return (T)envOr("POLISH", 600);
     if (key == "portal-window") return (T)envOr("PORTAL", 0);
     if (key == "dead-end-after") return (T)envOr("DEADEND", 0);

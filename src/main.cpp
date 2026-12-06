@@ -509,17 +509,18 @@ static std::string safeName() {
     return fmt::format("{}_{}", s, levelID());
 }
 
-static void exportAs(std::string const& ext) {
+// macro: what to save (the solved macro, or a copy of the best attempt so far)
+static void exportAs(std::string const& ext, std::vector<Input> macro, std::string const& suffix = "") {
     file::FilePickOptions opts;
-    opts.defaultPath = Mod::get()->getSaveDir() / (safeName() + "." + ext);
+    opts.defaultPath = Mod::get()->getSaveDir() / (safeName() + suffix + "." + ext);
     opts.filters.push_back({ext + " macro", {"*." + ext}});
-    async::spawn(file::pick(file::PickMode::SaveFile, opts), [ext](file::PickResult res) {
+    async::spawn(file::pick(file::PickMode::SaveFile, opts), [ext, macro = std::move(macro)](file::PickResult res) {
         if (!res || !res.unwrap()) return;
         auto path = *res.unwrap();
         bool ok = false;
-        if (ext == "json") ok = file::writeString(path, exportJson()).isOk();
-        else if (ext == "gdr") ok = file::writeBinary(path, exportGdr1()).isOk();
-        else if (auto d = exportGdr2()) ok = file::writeBinary(path, *d).isOk();
+        if (ext == "json") ok = file::writeString(path, exportJson(macro)).isOk();
+        else if (ext == "gdr") ok = file::writeBinary(path, exportGdr1(macro)).isOk();
+        else if (auto d = exportGdr2(macro)) ok = file::writeBinary(path, *d).isOk();
         Notification::create(ok ? "Macro exported!" : "Export failed", ok ? NotificationIcon::Success : NotificationIcon::Error)->show();
     });
 }
@@ -590,8 +591,23 @@ protected:
         m_watchMenu = CCMenu::create();
         m_watchMenu->setPosition({size.width / 2, 36});
         auto watchBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Watch Best So Far", "goldFont.fnt", "GJ_button_02.png", 0.6f), this, menu_selector(SolverPopup::onWatchBest));
+            ButtonSprite::create("Watch Best", "goldFont.fnt", "GJ_button_02.png", 0.55f), this, menu_selector(SolverPopup::onWatchBest));
+        watchBtn->setPosition({-112.f, 0});
         m_watchMenu->addChild(watchBtn);
+        // Export So Far: the best attempt right now, in any format
+        auto soFar = CCLabelBMFont::create("Export so far:", "goldFont.fnt");
+        soFar->setScale(0.4f);
+        soFar->setPosition({-18.f, 0});
+        m_watchMenu->addChild(soFar);
+        int k = 0;
+        for (auto ext : {"json", "gdr", "gdr2"}) {
+            auto b = CCMenuItemSpriteExtra::create(
+                ButtonSprite::create(fmt::format(".{}", ext).c_str(), "goldFont.fnt", "GJ_button_01.png", 0.5f), this, menu_selector(SolverPopup::onExportSoFar));
+            b->setUserObject(CCString::create(ext));
+            b->setPosition({40.f + k * 46.f, 0});
+            m_watchMenu->addChild(b);
+            ++k;
+        }
         m_mainLayer->addChild(m_watchMenu);
 
         this->scheduleUpdate();
@@ -639,7 +655,20 @@ protected:
 
     void onExport(CCObject* sender) {
         auto ext = static_cast<CCString*>(static_cast<CCNode*>(sender)->getUserObject())->getCString();
-        exportAs(ext);
+        exportAs(ext, g_result);
+    }
+
+    // Save the best attempt so far while solving keeps going (a copy is taken now).
+    void onExportSoFar(CCObject* sender) {
+        if (g_bestInputs.empty()) return;
+        auto ext = static_cast<CCString*>(static_cast<CCNode*>(sender)->getUserObject())->getCString();
+        std::vector<Input> m = g_bestInputs;
+        // don't leave a button held at the end of a partial macro
+        bool held[2] = {false, false};
+        for (auto& i : m) held[i.p2] = i.down;
+        int end = m.empty() ? 1 : m.back().tick + 1;
+        for (int p = 0; p < 2; ++p) if (held[p]) m.push_back({end, false, p == 1});
+        exportAs(ext, std::move(m), fmt::format("_sofar_{}pct", g_bestPercent));
     }
 
     void update(float) override {
