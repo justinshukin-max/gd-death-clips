@@ -110,18 +110,14 @@ struct AutoSolverReplay : gdr::Replay<AutoSolverReplay, gdr::Input<>> {
 };
 #include "import.inl"
 
-static Result<std::vector<Input>> macroFromFile(std::filesystem::path const& path) {
-    auto ext = path.extension().string();
-    for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
-    if (ext == ".json") {
-        // keeps the "window" data of the Precision Counter's own files
-        auto str = file::readString(path);
-        if (!str) return Err("Couldn't read that file.");
-        return macroFromJson(str.unwrap());
-    }
-    auto data = file::readBinary(path);
-    if (!data) return Err("Couldn't read that file.");
-    auto r = macroimport::importMacro(data.unwrap());
+// Any macro file: JSON (by content, keeping the Precision Counter's "window" data)
+// or .gdr / .gdr2 through the shared importer.
+static Result<std::vector<Input>> macroFromBytes(std::vector<uint8_t> const& data) {
+    size_t k = 0;
+    while (k < data.size() && (data[k] == ' ' || data[k] == '\n' || data[k] == '\r' || data[k] == '\t' || data[k] == 0xEF || data[k] == 0xBB || data[k] == 0xBF)) ++k;
+    if (k < data.size() && data[k] == '{')
+        return macroFromJson(std::string(data.begin() + k, data.end()));
+    auto r = macroimport::importMacro(data);
     if (!r.error.empty()) return Err(r.error);
     std::vector<Input> out;
     for (auto& i : r.inputs) if (!i.p2) out.push_back({i.tick, i.down});   // player 1 (the counter measures one player)
@@ -738,7 +734,9 @@ static void importMacroThen(std::function<void()> onLoaded) {
     async::spawn(file::pick(file::PickMode::OpenFile, opts), [onLoaded](file::PickResult res) {
         if (!res || !res.unwrap()) return;
         auto path = *res.unwrap();
-        auto macro = macroFromFile(path);
+        auto data = file::readBinary(path);
+        if (!data) { FLAlertLayer::create("Precision Counter", "Couldn't read that file.", "OK")->show(); return; }
+        auto macro = macroFromBytes(data.unwrap());
         if (!macro || macro.unwrap().empty()) {
             FLAlertLayer::create("Precision Counter", macro ? "That macro has no inputs." : macro.unwrapErr(), "OK")->show();
             return;
