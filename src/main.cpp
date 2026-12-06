@@ -168,7 +168,7 @@ static void beginSolving() {
     g_stallBatches = 0; g_lastTick = -1; g_exactReason.clear();
     g_bestInputs.clear();
     g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
-    g_windowStart = now(); g_simsWindow = 0; g_ticksWindowStart = g_ticksSimulated;
+    g_windowStart = now(); g_simsWindow = 0; g_updateCalls = 0; g_updateTicks = 0; g_gdStepCap = 1 << 30; g_timePhysics = g_timeReload = g_timeSafe = g_timeTotal = 0; g_ticksWindowStart = g_ticksSimulated;
     g_phase = Phase::Solving;
     if (g_useSafe && !g_pl->m_isPracticeMode) g_pl->togglePracticeMode(true);   // GD's own switch, once
     startSim({}, 0, true);
@@ -273,6 +273,18 @@ static void stopPlayback() {
     if (g_playLabel) { g_playLabel->removeFromParent(); g_playLabel = nullptr; }
     g_play = nullptr;
     g_playMacro.clear();
+}
+
+static double g_lastUiRefresh = 0;
+// Where solving time goes: GD physics, loading safe points (practice respawn),
+// saving safe points, and the solver's own thinking.
+static std::string timeBreakdown() {
+    double tot = g_timeTotal;
+    if (tot < 0.5) return "";
+    double think = std::max(0.0, tot - g_timePhysics - g_timeReload - g_timeSafe);
+    return fmt::format("Time: physics {:.0f}%  respawning {:.0f}%  saving {:.0f}%  thinking {:.0f}%  ({:.1f} ticks/GD call)",
+        100 * g_timePhysics / tot, 100 * g_timeReload / tot, 100 * g_timeSafe / tot, 100 * think / tot,
+        g_updateCalls ? (double)g_updateTicks / g_updateCalls : 0.0);
 }
 
 class SolverPopup;
@@ -635,13 +647,17 @@ protected:
         if (g_phase == Phase::Solving && g_pl) stepSolver(budget);
 
         double t = now();
+        // labels are re-laid-out on every change: only refresh them 4 times a second
+        bool refresh = t - g_lastUiRefresh >= 0.25 || g_phase != Phase::Solving;
+        if (refresh) g_lastUiRefresh = t;
         if (t - g_windowStart >= 1.0) {
             g_simsPerSec = g_simsWindow / (t - g_windowStart);
             g_ticksPerSec = (g_ticksSimulated - g_ticksWindowStart) / (t - g_windowStart);
             g_ticksWindowStart = g_ticksSimulated;
             g_simsWindow = 0; g_windowStart = t;
         }
-        switch (g_phase) {
+        if (!refresh) { /* skip label updates this frame */ }
+        else switch (g_phase) {
             case Phase::Solving:
                 {
                     std::string st = g_polish.on ? fmt::format("Solved! Making timings safer... input {}/{}", std::min(g_polish.i + 1, g_polish.cur.size()), g_polish.cur.size())
@@ -649,8 +665,9 @@ protected:
                     m_status->setString(st.c_str());
                 }
                 m_detail->setString(fmt::format(
-                    "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec, {:.0f} game ticks/sec)\nSafe points: {}   Remembered mistakes: {}   No progress for: {} sims{}",
+                    "Best: {}%   Inputs kept: {}\nSimulations: {} ({:.0f}/sec, {:.0f} game ticks/sec)\nSafe points: {}   Remembered mistakes: {}   No progress for: {} sims\n{}{}",
                     g_bestPercent, g_T.size(), g_sims, g_simsPerSec, g_ticksPerSec, g_safe.size(), g_failed.size(), g_sims - g_simsAtBest,
+                    timeBreakdown(),
                     g_useSafe ? "" : "\n(exact mode: " + g_exactReason + ")").c_str());
                 if (g_pl) m_diag->setString(fmt::format("tick {}  {:.1f}%  x {:.0f}  mode {}",
                     (int)g_pl->m_gameState.m_currentProgress, g_pl->getCurrentPercent(), g_pl->m_player1->getPositionX(),

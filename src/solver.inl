@@ -48,6 +48,10 @@ struct SimJob {
     // closest the player got to a hazard between clearFrom and clearTo (game units)
     int clearFrom = INT_MAX, clearTo = INT_MIN;
     float minClear = 1e9f;
+    // ticks where small physics steps are used (where the player is expected to die);
+    // everywhere else big steps, so GD does its per-call visual work far less often
+    int fineFrom = INT_MAX, fineTo = INT_MIN;
+    int wonAt = -1;            // tick the end was reached (anything after it doesn't count)
     bool softDeath = false;    // "died" by getting closer to a hazard than the kept distance
 };
 
@@ -119,6 +123,10 @@ static int g_bestTick = 0, g_bestPercent = 0;
 static double g_simsPerSec = 0;
 static long long g_simsWindow = 0;
 static double g_windowStart = 0;
+// where the time goes (shown on the solver screen)
+static double g_timePhysics = 0, g_timeReload = 0, g_timeSafe = 0, g_timeTotal = 0;
+static long long g_updateCalls = 0, g_updateTicks = 0;
+static int g_gdStepCap = 1 << 30;   // most ticks GD was seen to run in one update call
 static double g_ticksPerSec = 0;
 static long long g_ticksWindowStart = 0;
 
@@ -196,7 +204,13 @@ static void clearAllSafe() {
 }
 
 // place a checkpoint at the current moment, the way the practice-mode button does
+static void pushSafeImpl(int tick);
 static void pushSafe(int tick) {
+    double t0 = now();
+    pushSafeImpl(tick);
+    g_timeSafe += now() - t0;
+}
+static void pushSafeImpl(int tick) {
     if (!g_pl || !g_pl->m_isPracticeMode || !g_useSafe) return;
     if (!g_safe.empty() && tick <= g_safe.back().tick) return;   // stack stays in time order
     if (g_safe.size() >= 3000) return;
@@ -264,7 +278,13 @@ static void click(bool down, bool p2 = false) {
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
+static void startSimImpl(std::vector<Input> inputs, int changeTick, bool makeSafe);
 static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
+    double t0 = now();
+    startSimImpl(std::move(inputs), changeTick, makeSafe);
+    g_timeReload += now() - t0;
+}
+static void startSimImpl(std::vector<Input> inputs, int changeTick, bool makeSafe) {
     (void)changeTick; (void)makeSafe;
     if (g_job.held) click(false);
     if (g_job.held2) click(false, true);
@@ -531,6 +551,9 @@ static void startCandidate(SearchFrame& f, size_t ci) {
     // measure how close it comes to hazards from the new input until the end of the lookahead
     g_job.clearFrom = from;
     g_job.clearTo = f.death + (int)setting<int64_t>("lookahead");
+    // deaths are expected from the new input to the end of the lookahead: step finely there
+    g_job.fineFrom = std::min(from, f.death) - 2;
+    g_job.fineTo = f.death + (int)setting<int64_t>("lookahead") + 2;
 }
 
 // Kept distance: while searching, getting closer than this to a hazard counts as a
@@ -557,7 +580,7 @@ static void relaxSoft(int from, int to) {
 // Called by the game's collision pass (and the test level) with the distance from the
 // player to the nearest hazard this tick.
 static void solverClearance(int tick, float d, bool p2, bool flying) {
-    if (!g_job.active || g_job.dead) return;
+    if (!g_job.active || g_job.dead || g_job.wonAt >= 0) return;
     // kept distance only while flying (ship, wave, swing): that's where hugging the
     // walls looks wrong; cube-like modes pass close to spikes all the time
     if (flying && !g_verifying && d < softMarginAt(tick)) {
@@ -909,22 +932,35 @@ static void onSimDone() {
 
 static void stepSolver(double budgetSec) {
     double start = now();
+    struct TotalTimer { double s; ~TotalTimer() { g_timeTotal += now() - s; } } totalTimer{start};
     int batch = (int)setting<int64_t>("ticks-per-batch");
+    int fast = std::max(batch, std::min((int)setting<int64_t>("fast-batch"), g_gdStepCap));
     int interval = (int)setting<int64_t>("safe-interval");
     while (g_phase == Phase::Solving && now() - start < budgetSec) {
         if (!g_job.active) break;
         int before = (int)g_pl->m_gameState.m_currentProgress;
-        int steps = batch;
+        // big steps, except where this attempt is expected to die (exact death ticks
+        // and little wasted simulation after a death)
+        int steps = fast;
+        if (before >= g_job.fineFrom && before <= g_job.fineTo) steps = batch;
+        else if (before < g_job.fineFrom) steps = std::min(steps, std::max(1, g_job.fineFrom - before));
         if (g_job.makeSafe) steps = std::max(1, std::min(steps, interval - (before % interval)));
+        double t0 = now();
         g_stepping = true;
         g_pl->update(steps / 240.f);
         g_stepping = false;
+        g_timePhysics += now() - t0;
+        g_updateCalls++;
+        g_updateTicks += std::max(0, (int)g_pl->m_gameState.m_currentProgress - before);
         int tick = (int)g_pl->m_gameState.m_currentProgress;
         g_ticksSimulated += std::max(0, tick - before);
+        // GD may run fewer ticks per call than asked: remember its limit
+        if (tick > before && tick - before < steps && !g_job.dead && !g_pl->m_levelEndAnimationStarted && steps > batch)
+            g_gdStepCap = std::max(batch, tick - before);
         if (tick == g_lastTick) {
             if (++g_stallBatches > 2000) { finish(Phase::Failed, fmt::format("The level stopped advancing at tick {} ({}%).", tick, g_pl->getCurrentPercentInt())); return; }
         } else { g_stallBatches = 0; g_lastTick = tick; }
-        if (g_pl->getCurrentPercent() >= 100.f) g_job.won = true;
+        if (g_pl->getCurrentPercent() >= 100.f || g_job.wonAt >= 0) g_job.won = true;
 
         if (g_wantSafeAt >= 0 && !g_job.dead && !g_job.won && !g_pl->m_levelEndAnimationStarted)
             pushSafe(tick);
@@ -962,6 +998,8 @@ static void solverTickBegin(int tick) {
 // after GD processed a physics tick: remember the situation, request safe points
 static void solverTickEnd(int tick) {
     recordCtx(tick);
+    if (!g_job.dead && g_job.wonAt < 0 && (g_pl->m_levelEndAnimationStarted || g_pl->getCurrentPercent() >= 100.f))
+        g_job.wonAt = tick;
     int interval = (int)setting<int64_t>("safe-interval");
     if (!g_job.dead && g_job.makeSafe && g_useSafe && !g_job.held && !g_job.held2 && interval > 0 && tick % interval == 0 &&
         (g_safe.empty() || g_safe.back().tick < tick))
@@ -969,5 +1007,6 @@ static void solverTickEnd(int tick) {
 }
 
 static void solverPlayerDied(int tick, bool p2) {
+    if (g_job.wonAt >= 0) return;   // already finished in this step: a later "death" doesn't count
     if (g_job.active && !g_job.dead) { g_job.dead = true; g_job.deathTick = tick; g_job.deadP2 = p2; }
 }

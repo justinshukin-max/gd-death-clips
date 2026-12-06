@@ -41,6 +41,7 @@ template <class T> static T setting(char const* k) {
         return S_safe;
     }
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);
+    if (key == "fast-batch") return (T)envOr("FAST", 60);
     if (key == "keep-distance") return (T)envOr("KEEP", 6);
     if (key == "comfort-distance") return (T)envOr("COMFORT", 12);
     if (key == "clean-choices") return (T)envOr("CLEAN", 1);
@@ -316,6 +317,7 @@ static Level makeLevel(std::mt19937& rng, bool withOrbs, bool withShip, bool wit
 
 static double g_timeLimit = 120;
 static std::vector<Input> g_lastResult;
+static long long g_lastUpdates = 0;
 struct Outcome { long long ticks = 0, frames = 0, reSims = 0; Phase phase; long long sims; size_t inputs; bool replayOk; std::string msg; int leftoverObjects = 0; bool fellBackToExact = false; int toggles = 0; bool mirrorOkAtEnd = true; };
 
 static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
@@ -333,7 +335,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     g_polish = Polish{};
     g_stuckSims = envOr("STUCK", 1500); g_simsAtBest = 0;
     g_stallBatches = 0; g_lastTick = -1;
-    g_result.clear(); g_message.clear(); g_ticksSimulated = 0; g_checkpointsMade = 0; g_frames = 0; g_reSims = 0; g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
+    g_result.clear(); g_message.clear(); g_ticksSimulated = 0; g_updateCalls = 0; g_gdStepCap = 1 << 30; g_checkpointsMade = 0; g_frames = 0; g_reSims = 0; g_lastSim = LastSim{}; g_cutoff = (int)setting<int64_t>("dead-end-after"); g_cutoffHit = false; g_passes = 0;
     g_phase = Phase::Solving;
     if (g_useSafe && !pl->m_isPracticeMode) pl->togglePracticeMode(true);   // as beginSolving() in main.cpp
     startSim({}, 0, true);
@@ -360,7 +362,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     o.toggles = pl->toggles;
     o.fellBackToExact = S_safe && !g_useSafe;
     if (g_phase == Phase::Done) o.replayOk = replayPasses(lvl, g_result);
-    g_lastResult = g_result;
+    g_lastResult = g_result; g_lastUpdates = g_updateCalls;
     // same teardown as detachFromLevel() + the level being destroyed later
     g_phase = Phase::Idle; g_job.active = false;
     clearAllSafe();
@@ -435,7 +437,7 @@ static double robustness(Level const& L, std::vector<Input> const& m) {
 
 static int hard(int count, int tight) {
     std::mt19937 rng(4242 + tight);
-    int solved = 0, built = 0; long long sims = 0, ticks = 0, frames = 0, resims = 0, cps = 0; double rob = 0;
+    int solved = 0, built = 0; long long sims = 0, ticks = 0, frames = 0, resims = 0, cps = 0, ups = 0; double rob = 0;
     S_safe = true; K_progressBeforePhysics = false; K_drift = false; K_tickMismatch = false; K_foreign = false;
     S["max-sims"] = 60000;
     g_pops = g_scanToStrong = g_strongEvents = g_scanNoStrong = g_fallbackTries = 0;
@@ -447,13 +449,13 @@ static int hard(int count, int tight) {
         if (o.phase == Phase::Done) {
             if (!o.replayOk) { std::printf("  [FAIL] hard %d: false solve\n", n); return -1; }
             solved++; sims += o.sims; ticks += o.ticks; frames += o.frames; resims += o.reSims; cps += g_checkpointsMade;
-            rob += robustness(L, g_lastResult);
+            rob += robustness(L, g_lastResult); ups += g_lastUpdates;
         }
     }
     std::printf("   profile: pops=%lld avgScanToStrong=%.1f strongEvents=%lld scansWithoutStrong=%lld fallbackTries=%lld cands/frame=%.0f\n",
         g_pops, g_strongEvents ? (double)g_scanToStrong / g_strongEvents : 0.0, g_strongEvents, g_scanNoStrong, g_fallbackTries, 0.0);
-    std::printf("hard(tight=%d): %d levels, %d solved, per solve: %lld sims, %lld ticks, %lld decisions, %lld re-sims, %lld checkpoints | inputs with +-1 frame slack: %.0f%%\n", tight, built, solved,
-        solved ? sims / solved : 0, solved ? ticks / solved : 0, solved ? frames / solved : 0, solved ? resims / solved : 0, solved ? cps / solved : 0, solved ? 100.0 * rob / solved : 0.0);
+    std::printf("hard(tight=%d): %d levels, %d solved, per solve: %lld sims, %lld ticks, %lld decisions, %lld re-sims, %lld checkpoints, %lld update calls | inputs with +-1 frame slack: %.0f%%\n", tight, built, solved,
+        solved ? sims / solved : 0, solved ? ticks / solved : 0, solved ? frames / solved : 0, solved ? resims / solved : 0, solved ? cps / solved : 0, solved ? ups / solved : 0, solved ? 100.0 * rob / solved : 0.0);
     return solved;
 }
 
@@ -547,6 +549,7 @@ static int fuzz(int count) {
         bool ok = (o.phase == Phase::Done && o.replayOk) || o.phase == Phase::Failed || timedOut;
         bool clean = g_liveCheckpoints == 0 && o.leftoverObjects == 0;
         if (o.phase == Phase::Done) { solved++; solvedSims += o.sims; solvedTicks += o.ticks; rob += robustness(L, g_lastResult); }
+        if (getenv("FDEBUG")) std::printf("F %d %s safe=%d drift=%d mism=%d pb=%d %s\n", n, phaseName(o.phase), S_safe, K_drift, K_tickMismatch, K_progressBeforePhysics, o.msg.c_str());
         if (!ok || !clean) { fails++; std::printf("  [FAIL] fuzz %d: %s replay=%d live=%d leftover=%d %s\n", n, phaseName(o.phase), o.replayOk, g_liveCheckpoints, o.leftoverObjects, o.msg.c_str()); }
     }
     std::printf("fuzz: %d random levels, %d solved (all verified by replay), avg %lld sims / %lld ticks per solve, %d still running at the 20s test limit, %d failure(s) | slack %.0f%%\n", count, solved, solved ? solvedSims / solved : 0, solved ? solvedTicks / solved : 0, slow, fails, solved ? 100.0 * rob / solved : 0.0);
