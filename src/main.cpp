@@ -8,6 +8,7 @@
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/utils/file.hpp>
+#include <gdr/gdr.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -100,6 +101,30 @@ static Result<std::vector<Input>> macroFromJson(std::string const& str) {
         out.push_back(in);
     }
     std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.tick < b.tick; });
+    return Ok(out);
+}
+
+// .gdr / .gdr2 (and any GDR JSON) through the same importer AutoSolver uses
+struct AutoSolverReplay : gdr::Replay<AutoSolverReplay, gdr::Input<>> {
+    AutoSolverReplay() : Replay("AutoMacro", 1) {}
+};
+#include "import.inl"
+
+static Result<std::vector<Input>> macroFromFile(std::filesystem::path const& path) {
+    auto ext = path.extension().string();
+    for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+    if (ext == ".json") {
+        // keeps the "window" data of the Precision Counter's own files
+        auto str = file::readString(path);
+        if (!str) return Err("Couldn't read that file.");
+        return macroFromJson(str.unwrap());
+    }
+    auto data = file::readBinary(path);
+    if (!data) return Err("Couldn't read that file.");
+    auto r = macroimport::importMacro(data.unwrap());
+    if (!r.error.empty()) return Err(r.error);
+    std::vector<Input> out;
+    for (auto& i : r.inputs) if (!i.p2) out.push_back({i.tick, i.down});   // player 1 (the counter measures one player)
     return Ok(out);
 }
 
@@ -709,13 +734,11 @@ class $modify(AMPlayLayer, PlayLayer) {
 // ---------------------------------------------------------------------------
 static void importMacroThen(std::function<void()> onLoaded) {
     file::FilePickOptions opts;
-    opts.filters.push_back({"GDR JSON macro", {"*.json", "*.gdr.json"}});
+    opts.filters.push_back({"Macro (.json, .gdr, .gdr2)", {"*.json", "*.gdr", "*.gdr2"}});
     async::spawn(file::pick(file::PickMode::OpenFile, opts), [onLoaded](file::PickResult res) {
         if (!res || !res.unwrap()) return;
         auto path = *res.unwrap();
-        auto str = file::readString(path);
-        if (!str) { FLAlertLayer::create("Precision Counter", "Couldn't read that file.", "OK")->show(); return; }
-        auto macro = macroFromJson(str.unwrap());
+        auto macro = macroFromFile(path);
         if (!macro || macro.unwrap().empty()) {
             FLAlertLayer::create("Precision Counter", macro ? "That macro has no inputs." : macro.unwrapErr(), "OK")->show();
             return;

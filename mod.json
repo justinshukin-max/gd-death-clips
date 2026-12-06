@@ -5,7 +5,7 @@
 	},
 	"id": "jim.automacro",
 	"name": "AutoMacro + Precision Counter",
-	"version": "v1.2.0",
+	"version": "v1.3.0",
 	"developer": "Jim",
 	"description": "Solves a level by simulating it with the game's own physics, exports a macro, and shows the frame window of every input while it plays.",
 	"settings": {

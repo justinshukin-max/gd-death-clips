@@ -18,3 +18,7 @@ endif()
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 setup_geode_mod(${PROJECT_NAME})
+
+# libGDR: read .gdr2 macros (same pinned version as AutoSolver)
+CPMAddPackage("gh:maxnut/GDReplayFormat#d8d2f0b1193a46cdf47b413dc832616dd052b6a9")
+target_link_libraries(${PROJECT_NAME} libGDR)
