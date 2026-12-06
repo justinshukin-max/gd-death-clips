@@ -19,6 +19,9 @@ struct Input {
     int tick;
     bool down;
     bool p2 = false;    // 2-player levels: the input is for player 2
+    // how many ticks earlier / later the whole level still passes (measured by the
+    // safer-timings pass; -1 = not measured). Exported for the Precision Counter.
+    int early = -1, late = -1;
 };
 static bool g_twoPlayer = false;
 // Game ticks per "decision step". GD runs 240 ticks a second, so neighbouring ticks give
@@ -807,6 +810,8 @@ static void polishNext() {
         // both sides measured: move to the middle of the passing range
         int c = (P.lo + P.hi) / 2;
         if (c != 0) { P.cur[P.i].tick += c; P.moved++; }
+        P.cur[P.i].early = c - P.lo;
+        P.cur[P.i].late = P.hi - c;
         P.i++; P.side = -1; P.d = -1; P.lo = P.hi = 0;
     }
     polishDone();

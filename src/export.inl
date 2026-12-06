@@ -20,8 +20,11 @@ static std::string exportJson(std::vector<Input> const& macro = g_result) {
         "\"ldm\": false,\n\"platformer\": false,\n\"framerate\": 240.0,\n\"duration\": {:.3f},\n\"inputs\": [\n",
         levelID(), jsonEscape(levelName()), macro.empty() ? 0.0 : macro.back().tick / 240.0);
     for (size_t i = 0; i < macro.size(); ++i)
-        s += fmt::format("  {{\"frame\": {}, \"btn\": 1, \"2p\": {}, \"down\": {}}}{}\n",
-            macro[i].tick, macro[i].p2 ? "true" : "false", macro[i].down ? "true" : "false", i + 1 < macro.size() ? "," : "");
+        s += fmt::format("  {{\"frame\": {}, \"btn\": 1, \"2p\": {}, \"down\": {}{}}}{}\n",
+            macro[i].tick, macro[i].p2 ? "true" : "false", macro[i].down ? "true" : "false",
+            // timing window in the Precision Counter's format: [ticks earlier, ticks later]
+            macro[i].early >= 0 ? fmt::format(", \"window\": [{}, {}]", macro[i].early, macro[i].late) : std::string(),
+            i + 1 < macro.size() ? "," : "");
     return s + "]\n}\n";
 }
 

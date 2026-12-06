@@ -14,7 +14,7 @@
 
 namespace fmt { using std::format; }
 
-struct Input { int tick; bool down; bool p2 = false; };
+struct Input { int tick; bool down; bool p2 = false; int early = -1, late = -1; };
 static std::vector<Input> g_result;
 static std::string g_name = "Test \"Level\" \\ with ünicode\nand newline";
 static std::string levelName() { return g_name; }
@@ -30,6 +30,17 @@ static void writeFile(const char* path, std::vector<uint8_t> const& b) {
 }
 
 int main(int argc, char** argv) {
+    {   // timing windows go into the .json in the Precision Counter's format
+        auto saved = g_result;
+        g_result = {{10, true, false, 3, 5}, {11, false}};
+        auto js = exportJson();
+        std::printf("%s windows exported for the Precision Counter\n",
+            (js.find("\"window\": [3, 5]") != std::string::npos && js.find("\"down\": false}") != std::string::npos) ? "PASS" : "FAIL");
+        auto r = macroimport::importMacro(std::vector<uint8_t>(js.begin(), js.end()));
+        std::printf("%s .json with windows still imports (%zu inputs)\n", (r.error.empty() && r.inputs.size() == 2) ? "PASS" : "FAIL", r.inputs.size());
+        g_result = saved;
+    }
+
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dir = argc > 1 ? argv[1] : ".";
     int fails = 0;
