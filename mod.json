@@ -5,7 +5,7 @@
 	},
 	"id": "jim.autosolver",
 	"name": "AutoSolver",
-	"version": "v1.13.0",
+	"version": "v1.14.0",
 	"developer": "Jim",
 	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
 	"settings": {
@@ -20,21 +20,21 @@
 			"type": "int",
 			"name": "Search Window (ticks)",
 			"description": "How far before a death (240 TPS ticks) to try inputs.",
-			"default": 60,
+			"default": 160,
 			"min": 5,
-			"max": 480
+			"max": 600
 		},
 		"lookahead": {
 			"type": "int",
 			"name": "Survival Lookahead (ticks)",
-			"default": 30,
+			"default": 40,
 			"min": 5,
 			"max": 480
 		},
 		"safe-interval": {
 			"type": "int",
 			"name": "Safe Point Interval (ticks)",
-			"default": 30,
+			"default": 120,
 			"min": 10,
 			"max": 2400
 		},
@@ -138,9 +138,9 @@
 		},
 		"safety-margin": {
 			"type": "int",
-			"name": "Safety Margin (frames)",
-			"description": "While solving, an input only counts as good if it also works this many frames earlier and later. Frame-perfect inputs are used only as a last resort. 0 = off.",
-			"default": 1, "min": 0, "max": 6
+			"name": "Safety Margin (ticks)",
+			"description": "While solving, an input only counts as good if it also works this many ticks (1/240 s) earlier and later. Frame-perfect inputs are used only as a last resort. 0 = off.",
+			"default": 2, "min": 0, "max": 24
 		},
 		"polish-replays": {
 			"type": "int",

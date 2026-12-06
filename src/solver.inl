@@ -20,7 +20,11 @@ struct Input {
     bool down;
     bool p2 = false;    // 2-player levels: the input is for player 2
 };
-static bool g_twoPlayer = false;   // the level is a 2-player level (separate controls)
+static bool g_twoPlayer = false;
+// Game ticks per "decision step". GD runs 240 ticks a second, so neighbouring ticks give
+// nearly the same result: candidates are scanned every g_timeScale ticks first (single
+// ticks after), and re-timing shifts / safety checks are scaled the same way.
+static int g_timeScale = 1;   // the level is a 2-player level (separate controls)
 
 // CTX_AIRTAP: modes where a tap in mid-air does something (UFO flap, swing flip)
 enum CtxFlags : uint8_t { CTX_GROUND = 1, CTX_RING = 2, CTX_HOLDMODE = 4, CTX_ROBOT = 8, CTX_VALID = 16, CTX_AIRTAP = 32 };
@@ -416,11 +420,14 @@ static std::vector<Candidate> buildCandidates(int death) {
     for (int t = death - 1; t >= fromP; --t) {
         uint8_t c = ctxAt(t);
         int dist = centered(c, death - t);
+        if (g_timeScale > 1 && (death - t) % g_timeScale != 0) dist += 50000;   // in-between ticks: after the coarse pass
         if (held) { add(((c & CTX_HOLDMODE) ? 0 : 1) * 100000L + dist, t, {{t, false}}, c); continue; }
         if (c & CTX_HOLDMODE) { add(dist, t, {{t, true}}, c); continue; }
         if ((c & CTX_ROBOT) && (c & CTX_GROUND)) {
-            for (int len : {1, 4, 8, 14, 22, 30})
-                add(100000L + dist * 4 + len, t, {{t, true}, {t + len, false}}, c);
+            for (int len0 : {1, 4, 8, 14, 22, 30}) {
+                int len = len0 == 1 ? 1 : len0 * g_timeScale;
+                add(100000L + dist * 4 + len0, t, {{t, true}, {t + len, false}}, c);
+            }
             continue;
         }
         bool useful = c & (CTX_RING | CTX_GROUND);
@@ -499,7 +506,8 @@ static std::vector<Candidate> buildCandidates(int death) {
     for (int j = std::max(0, n - repairDepth); j < n; ++j) {
         int prevT = j > 0 ? g_T[j - 1].tick : 0;
         int nextT = j + 1 < n ? g_T[j + 1].tick : death;
-        for (int d : (g_widenLevel > 0 ? SHIFTS_WIDE : SHIFTS)) {
+        for (int d0 : (g_widenLevel > 0 ? SHIFTS_WIDE : SHIFTS)) {
+            int d = d0 * g_timeScale;
             int nt = g_T[j].tick + d;
             if (nt <= prevT || nt >= nextT) continue;
             Candidate c;
@@ -771,7 +779,7 @@ struct Polish {
     int side = -1, d = -1, lo = 0, hi = 0, replays = 0, moved = 0;
 };
 static Polish g_polish;
-static constexpr int POLISH_RANGE = 4;
+#define POLISH_RANGE (4 * g_timeScale)
 
 static void polishDone() {
     g_polish.on = false;

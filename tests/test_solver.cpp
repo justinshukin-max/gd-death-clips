@@ -103,13 +103,15 @@ static bool K_progressBeforePhysics = false; // which side of the physics step t
 static bool K_drift = false;                 // checkpoints restore slightly wrong state
 static bool K_tickMismatch = false;          // checkpoints restore to a different tick
 static bool K_foreign = false;               // GD adds checkpoints of its own
+static int K_slow = 1;                       // game ticks per physics step
 
 struct GJBaseGameLayer {
     GameState m_gameState;
     bool holding = false, prevHolding = false, holding2 = false, prevHolding2 = false;
     bool twoP = false;
     virtual ~GJBaseGameLayer() = default;
-    void handleButton(bool down, int, bool p1) { if (p1 || !twoP) holding = down; else holding2 = down; }
+    bool pressBufBase = false;
+    void handleButton(bool down, int, bool p1) { if (p1 || !twoP) { holding = down; if (down) pressBufBase = true; } else holding2 = down; }
 };
 
 static void solverPlayerDied(int tick, bool p2);
@@ -135,7 +137,7 @@ struct PlayLayer : GJBaseGameLayer {
     bool onOrb(int px) const { for (auto [a, b] : lvl.orbs) if (px >= a && px <= b) return true; return false; }
 
     void fullReset() {
-        x = 0; y = 0; vy = 0; robotHold = 0; ringUsed = false; holding = prevHolding = false; itemCount = 0;
+        x = 0; y = 0; vy = 0; robotHold = 0; ringUsed = false; holding = prevHolding = false; pressBufBase = false; itemCount = 0;
         m_gameState.m_currentProgress = 0; m_levelEndAnimationStarted = false; p1.m_isOnGround = true;
         y2 = 0; vy2 = 0; holding2 = prevHolding2 = false; p2o.m_isOnGround = true; twoP = lvl.twoPlayer;
     }
@@ -145,6 +147,7 @@ struct PlayLayer : GJBaseGameLayer {
             x = c->x; y = c->y; vy = c->vy; robotHold = c->robotHold; ringUsed = c->ringUsed;
             p1.m_isOnGround = c->onGround; m_gameState.m_currentProgress = c->prog;
             y2 = c->y2; vy2 = c->vy2; p2o.m_isOnGround = c->onGround2; holding2 = prevHolding2 = false;
+            pressBufBase = false;
             holding = prevHolding = false;   // GD doesn't keep the held button across a respawn
             m_levelEndAnimationStarted = false;
             if (K_drift && (c->prog / 60) % 5 == 2) y += 3;
@@ -191,7 +194,21 @@ struct PlayLayer : GJBaseGameLayer {
 
     void die(bool p2 = false);
 
+    // K_slow > 1: the game runs K_slow ticks per physics step (like GD at 240 TPS vs
+    // ~60 FPS-scale motion). A press between steps is buffered, like GD's input queue.
     void physics() {
+        if (K_slow > 1) {
+            if (m_gameState.m_currentProgress % K_slow != 0) return;
+            bool saved = holding;
+            if (pressBufBase) holding = true;
+            pressBufBase = false;
+            physicsStep();
+            holding = saved;
+            return;
+        }
+        physicsStep();
+    }
+    void physicsStep() {
         Mode m = modeAt(x);
         p1.m_isShip = m == SHIP; p1.m_isRobot = m == ROBOT; p1.m_isDart = m == WAVE;
         bool pressEdge = holding && !prevHolding;
@@ -274,7 +291,7 @@ static bool replayPasses(Level const& lvl, std::vector<Input> const& macro) {
     PlayLayer pl; pl.lvl = lvl; pl.fullReset();
     PlayLayer* saved = g_pl; g_pl = nullptr;   // solver hooks off
     size_t next = 0; bool died = false;
-    for (int guard = 0; guard < lvl.length * 4 && !pl.m_levelEndAnimationStarted; ++guard) {
+    for (int guard = 0; guard < lvl.length * 4 * K_slow && !pl.m_levelEndAnimationStarted; ++guard) {
         int tick = pl.m_gameState.m_currentProgress;
         while (next < macro.size() && macro[next].tick <= tick) { auto& m = macro[next++]; pl.handleButton(m.down, 1, !m.p2); }
         Level const& L = pl.lvl; (void)L;
@@ -328,6 +345,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     // same init as beginSolving() in main.cpp
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
+    K_slow = envOr("SLOW", 1); g_timeScale = envOr("TSCALE", 1);
     g_twoPlayer = lvl.twoPlayer; g_softEarlyFirst = envOr("EARLY", 1) != 0; SOFT_SAME = envOr("SAME", 1 << 30); SOFT_TRIES = envOr("TRIES", 200); g_relaxStreak = 0; g_otherPass = envOr("OTHER", 2); g_mergeInputs = envOr("MERGE", 1) != 0;
     g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softOff.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
@@ -401,7 +419,7 @@ static bool makeConstructed(std::mt19937& rng, int tight, Level& out, std::vecto
     size_t next = 0;
     while (!pl.m_levelEndAnimationStarted && pl.x <= L.length) {
         int tick = pl.m_gameState.m_currentProgress;
-        while (next < macro.size() && macro[next].tick <= tick) pl.holding = macro[next++].down;
+        while (next < macro.size() && macro[next].tick <= tick) pl.handleButton(macro[next++].down, 1, true);
         pl.physics(); pl.m_gameState.m_currentProgress++;
         if (pl.x >= 0 && pl.x < (int)ys.size()) ys[pl.x] = pl.y;
     }
@@ -466,7 +484,7 @@ static Clean cleanness(Level const& lvl, std::vector<Input> const& macro) {
     PlayLayer pl; pl.lvl = lvl; pl.fullReset();
     PlayLayer* saved = g_pl; g_pl = nullptr;
     size_t next = 0; long long near = 0, scr = 0; double sum = 0;
-    for (int guard = 0; guard < lvl.length * 4 && !pl.m_levelEndAnimationStarted; ++guard) {
+    for (int guard = 0; guard < lvl.length * 4 * K_slow && !pl.m_levelEndAnimationStarted; ++guard) {
         int tick = pl.m_gameState.m_currentProgress;
         while (next < macro.size() && macro[next].tick <= tick) { auto& m = macro[next++]; pl.handleButton(m.down, 1, !m.p2); }
         pl.physics(); pl.m_gameState.m_currentProgress++;
