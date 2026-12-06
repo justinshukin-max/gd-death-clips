@@ -161,7 +161,7 @@ static void beginSolving() {
     if (g_pl->m_isPlatformer) { finish(Phase::Failed, "Platformer levels aren't supported."); return; }
     g_sims = 0; g_simsAtBest = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
-    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softMargin.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softOff.clear(); g_relaxStreak = 0; g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -325,6 +325,9 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
         GJBaseGameLayer::collisionCheckObjects(player, objects, count, dt);
         if (!g_stepping || !g_pl || static_cast<GJBaseGameLayer*>(g_pl) != this || !solverActive()) return;
         if (!player || !objects || (player != m_player1 && player != m_player2)) return;
+        // only needed while flying (ship, wave, swing): cube-like modes skip the cost
+        bool flying = player->m_isShip || player->m_isDart || player->m_isSwing;
+        if (!flying) return;
         cocos2d::CCRect pr = player->getObjectRect();
         float best = 1e9f;
         int n = std::min<int>(count, (int)objects->size());
@@ -350,7 +353,7 @@ class $modify(ASBaseLayer, GJBaseGameLayer) {
             }
             if (d < best) best = d;
         }
-        if (best < 1e8f) solverClearance((int)m_gameState.m_currentProgress, best, player == m_player2);
+        if (best < 1e8f) solverClearance((int)m_gameState.m_currentProgress, best, player == m_player2, flying);
     }
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         bool sim = g_pl && static_cast<GJBaseGameLayer*>(g_pl) == this && solverActive();

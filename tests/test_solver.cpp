@@ -1,3 +1,4 @@
+#include <set>
 // Tests the real AutoSolver core (src/solver.inl) against a fake level.
 // Build: g++ -std=c++23 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all tests/test_solver.cpp
 // The fake level mimics the parts of GD the solver touches: ticks, clicks,
@@ -42,7 +43,7 @@ template <class T> static T setting(char const* k) {
     if (key == "learn-weight") return (T)envOr("LEARNW", 400);
     if (key == "keep-distance") return (T)envOr("KEEP", 6);
     if (key == "comfort-distance") return (T)envOr("COMFORT", 12);
-    if (key == "clean-choices") return (T)envOr("CLEAN", 3);
+    if (key == "clean-choices") return (T)envOr("CLEAN", 1);
     if (key == "safety-margin") return (T)envOr("MARGIN", 0);
     if (key == "polish-replays") return (T)envOr("POLISH", 600);
     if (key == "portal-window") return (T)envOr("PORTAL", 0);
@@ -92,6 +93,7 @@ struct Level {
     std::vector<std::pair<int, int>> orbs;          // [a,b] orb reachable
     std::vector<std::tuple<int, int, int, int>> corridors; // [a,b) floor, ceil (ship)
     bool twoPlayer = false;
+    std::set<int> forcedClose;   // spots where the only path passes very close to a hazard (like real levels)
     std::map<int, int> spikes2;                     // 2-player: spikes for player 2 (a cube)
 };
 
@@ -110,7 +112,7 @@ struct GJBaseGameLayer {
 };
 
 static void solverPlayerDied(int tick, bool p2);
-static void solverClearance(int tick, float d, bool p2);
+static void solverClearance(int tick, float d, bool p2, bool flying);
 static bool isSolverLayer(void const* pl);
 static bool solverActive();
 static void solverTickBegin(int tick);
@@ -213,7 +215,7 @@ struct PlayLayer : GJBaseGameLayer {
         bool pit = inPit(x);
         if (!pit && y <= 0) { y = 0; vy = 0; p1.m_isOnGround = true; } else if (y > 0 || pit) p1.m_isOnGround = false;
         if ((m == SHIP || m == WAVE) && y > 120) { y = 120; vy = 0; }
-        if (isSolverLayer(this)) solverClearance(m_gameState.m_currentProgress, clearance(), false);
+        if (isSolverLayer(this)) solverClearance(m_gameState.m_currentProgress, clearance(), false, m == SHIP || m == WAVE);
         // rings touching flag for context
         rings.n = (onOrb(x) && !ringUsed) ? 1 : 0;
         p1.m_touchingRings = &rings;
@@ -236,6 +238,7 @@ struct PlayLayer : GJBaseGameLayer {
         float d = 1e9f;
         for (int dx = -4; dx <= 4; ++dx) if (auto it = lvl.spikes.find(x + dx); it != lvl.spikes.end()) d = std::min(d, (float)(y - it->second));
         for (auto [a, b, f, c] : lvl.corridors) if (x >= a - 4 && x < b + 4) d = std::min(d, (float)std::min(y - f, c - y));
+        if (lvl.forcedClose.count(x)) d = std::min(d, 1.f);
         return std::max(d, 0.f);
     }
     void processCommands();
@@ -323,8 +326,8 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     // same init as beginSolving() in main.cpp
     g_sims = 0; g_bestTick = 0; g_bestPercent = 0;
     g_useSafe = setting<bool>("safe-points");
-    g_twoPlayer = lvl.twoPlayer; g_otherPass = envOr("OTHER", 2); g_mergeInputs = envOr("MERGE", 1) != 0;
-    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softMargin.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_twoPlayer = lvl.twoPlayer; g_softEarlyFirst = envOr("EARLY", 1) != 0; SOFT_SAME = envOr("SAME", 1 << 30); SOFT_TRIES = envOr("TRIES", 200); g_relaxStreak = 0; g_otherPass = envOr("OTHER", 2); g_mergeInputs = envOr("MERGE", 1) != 0;
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softOff.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -466,7 +469,8 @@ static Clean cleanness(Level const& lvl, std::vector<Input> const& macro) {
         while (next < macro.size() && macro[next].tick <= tick) { auto& m = macro[next++]; pl.handleButton(m.down, 1, !m.p2); }
         pl.physics(); pl.m_gameState.m_currentProgress++;
         float c = pl.clearance();
-        if (c < 40) { near++; sum += c; if (c < 3) scr++; }
+        Mode md = pl.modeAt(pl.x);
+        if (c < 40 && (md == SHIP || md == WAVE)) { near++; sum += c; if (c < 3) scr++; }
     }
     g_pl = saved;
     return {near ? (double)scr / near : 0, near ? sum / near : 40};
@@ -495,9 +499,30 @@ static int cleanBench(int count) {
             auto c = cleanness(L, g_lastResult); scrape += c.scrape; avg += c.avg;
         }
     }
-    std::printf("clean: %d levels, %d solved, avg %lld sims, %lld inputs | scraping %.1f%% of near-hazard ticks, avg distance %.1f | %d failure(s)\n",
+    std::printf("clean: %d levels, %d solved, avg %lld sims, %lld inputs | ship/wave scraping %.1f%% of near-wall ticks, avg distance %.1f | %d failure(s)\n",
         count, solved, solved ? sims / solved : 0, solved ? inputs / solved : 0, solved ? 100 * scrape / solved : 0.0, solved ? avg / solved : 0.0, fails);
     return fails;
+}
+
+// Real levels: lots of spots where the player can't avoid passing close to a hazard.
+static int tightPath(int count) {
+    std::mt19937 rng(99);
+    int solved = 0, slow = 0; long long sims = 0;
+    for (int n = 0; n < count; ++n) {
+        S_safe = true; S["max-sims"] = 60000;
+        Level L; L.length = 1200; L.modes.push_back({0, CUBE});
+        for (int x = 70; x < 380; x += 45 + rng() % 60) L.spikes[x] = 5 + rng() % 35;
+        L.modes.push_back({400, SHIP});
+        for (int a = 430; a < 720; a += 60) { int f = rng() % 40; L.corridors.push_back({a, a + 60, f, f + 45 + (int)(rng() % 30)}); }
+        L.modes.push_back({800, CUBE});
+        for (int x = 850; x < 1150; x += 45 + rng() % 60) L.spikes[x] = 5 + rng() % 35;
+        for (int x = 20; x < 1180; x += 15 + rng() % 30) L.forcedClose.insert(x);
+        g_timeLimit = 20; Outcome o = runSolve(L); g_timeLimit = 120;
+        if (o.phase == Phase::Done && o.replayOk) { solved++; sims += o.sims; }
+        else slow++;
+    }
+    std::printf("tightpath: %d levels, %d solved, avg %lld sims, %d not solved in time\n", count, solved, solved ? sims / solved : 0, slow);
+    return 0;
 }
 
 static int fuzz(int count) {
@@ -557,6 +582,7 @@ static int duo(int count) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "hard") { int c = argc > 2 ? std::atoi(argv[2]) : 40; int r1 = hard(c, 6), r2 = hard(c, 3); return (r1 < 0 || r2 < 0) ? 1 : 0; }
+    if (argc > 1 && std::string(argv[1]) == "tight") return tightPath(argc > 2 ? std::atoi(argv[2]) : 30);
     if (argc > 1 && std::string(argv[1]) == "clean") return cleanBench(argc > 2 ? std::atoi(argv[2]) : 40) ? 1 : 0;
     if (argc > 1 && std::string(argv[1]) == "duo") return duo(argc > 2 ? std::atoi(argv[2]) : 40) ? 1 : 0;
     if (argc > 1 && std::string(argv[1]) == "fuzz") return fuzz(argc > 2 ? std::atoi(argv[2]) : 60) ? 1 : 0;

@@ -75,6 +75,7 @@ struct SearchFrame {
     bool deathP2 = false;
     bool otherTried = false;    // 2-player: re-opened with the other player's inputs
     bool softDeath = false;     // the death that opened this decision was a kept-distance one
+    int softTried = 0, softSame = 0;   // options tried / of those, too close at the same spot
     int widen = 0;              // times this decision was re-opened with a wider search
 };
 static int g_widenLevel = 0;
@@ -536,20 +537,30 @@ static void startCandidate(SearchFrame& f, size_t ci) {
 // death, so the solver corrects early (centred ship/wave, clean jumps) instead of
 // only reacting at the last frame. Where that's impossible the distance for that
 // stretch of the level is halved, down to 0 (= real hitboxes only).
-static constexpr int SOFT_REGION = 64;
-static std::vector<float> g_softMargin;
-static float& softMarginAt(int tick) {
-    size_t r = (size_t)std::max(0, tick) / SOFT_REGION;
-    if (r >= g_softMargin.size()) g_softMargin.resize(r + 64, (float)setting<int64_t>("keep-distance"));
-    return g_softMargin[r];
+static std::vector<uint8_t> g_softOff;   // ticks where passing close was found to be unavoidable
+static float softMarginAt(int tick) {
+    if (tick >= 0 && (size_t)tick < g_softOff.size() && g_softOff[tick]) return 0.f;
+    return (float)setting<int64_t>("keep-distance");
 }
 static long long g_relaxes = 0;
+static int SOFT_SAME = 1 << 30;   // (same-spot shortcut: measured, hurt clean flying; off)
+static int g_relaxStreak = 0;     // distance searches in a row that failed
+static bool g_softEarlyFirst = true;     // this many options all too close at the same spot = unavoidable
+static int SOFT_TRIES = 200;   // most options tried to keep the distance before accepting a close pass
+static void relaxSoft(int from, int to) {
+    from = std::max(0, from);
+    if (to < from) return;
+    if ((size_t)to >= g_softOff.size()) g_softOff.resize(to + 1024, 0);
+    for (int t = from; t <= to; ++t) g_softOff[t] = 1;
+}
 
 // Called by the game's collision pass (and the test level) with the distance from the
 // player to the nearest hazard this tick.
-static void solverClearance(int tick, float d, bool p2) {
+static void solverClearance(int tick, float d, bool p2, bool flying) {
     if (!g_job.active || g_job.dead) return;
-    if (!g_verifying && d < softMarginAt(tick)) {
+    // kept distance only while flying (ship, wave, swing): that's where hugging the
+    // walls looks wrong; cube-like modes pass close to spikes all the time
+    if (flying && !g_verifying && d < softMarginAt(tick)) {
         g_job.dead = true; g_job.deathTick = tick; g_job.deadP2 = p2 && g_twoPlayer; g_job.softDeath = true;
         return;
     }
@@ -586,6 +597,26 @@ static void tryNext() {
     while (!g_stack.empty()) {
         auto& f = g_stack.back();
         g_T = f.base;
+        // Kept distance, cheaply: if a handful of options can't keep away from the
+        // hazard here, passing close is part of the path. Drop the kept distance for
+        // this stretch and simply carry on with the same inputs (no long search).
+        bool sameSpot = f.softTried >= SOFT_SAME && f.softSame == f.softTried;
+        if (f.softDeath && f.strongFound == 0 && (sameSpot || (int)f.idx >= SOFT_TRIES)) {
+            // a very narrow part (failing again and again): skip the kept distance for
+            // the next ~2.5 seconds instead of searching at every spot
+            int extra = ++g_relaxStreak >= 3 ? 600 : 0;
+            if (sameSpot) relaxSoft(f.death - 3, f.death + 3);   // just this close pass
+            else relaxSoft(f.death - 3, f.death + (int)setting<int64_t>("lookahead") + extra);
+            std::vector<Input> base = f.base;
+            int from = f.death;
+            g_stack.pop_back();
+            g_T = base;
+            g_lastSim.valid = false;
+            g_relaxes++;
+            g_testing = false;
+            startSim(std::move(base), from, true);
+            return;
+        }
         if (!f.fallback) {
             // Dead end detection: candidates are tried most promising first; if the
             // first N got nowhere at all, the rest almost never do, so back out now.
@@ -625,22 +656,18 @@ static void tryNext() {
             f.strongFound = 0; f.firstStrongIdx = -1;
             continue;
         }
-        // Nothing keeps the distance here: allow closer passes in this stretch and
-        // try the same options again (earlier "mistakes" may be fine now).
+        // Exhausted while keeping distance: drop it for this stretch and carry on.
         if (f.softDeath) {
-            int look = (int)setting<int64_t>("lookahead");
-            float& m = softMarginAt(f.death);
-            if (m > 0) {
-                m = m >= 2 ? m / 2 : 0;
-                float& m2 = softMarginAt(f.death + look);   // the options may get close a bit later
-                m2 = std::min(m2, m);
-                if (m == 0) f.softDeath = false;
-                g_failed.clear();
-                g_lastSim.valid = false;
-                f.idx = 0; f.partial.clear(); f.fbIdx = 0; f.fallback = false; f.strongFound = 0; f.firstStrongIdx = -1; f.robust.clear();
-                g_relaxes++;
-                continue;
-            }
+            relaxSoft(f.death - 3, f.death + (int)setting<int64_t>("lookahead"));
+            std::vector<Input> base = f.base;
+            int from = f.death;
+            g_stack.pop_back();
+            g_T = base;
+            g_lastSim.valid = false;
+            g_relaxes++;
+            g_testing = false;
+            startSim(std::move(base), from, true);
+            return;
         }
         // 2-player: before giving up, also try inputs for the player that didn't die
         // (its position can matter too). Options already tried are skipped instantly.
@@ -700,6 +727,13 @@ static void pushFrame(int death) {
     f.deathP2 = g_lastDeathP2 = g_job.deadP2;
     f.softDeath = g_job.softDeath;
     f.cands = buildCandidates(death);
+    // Too close to a wall (not a real death): steering away needs an earlier
+    // correction, so try the earliest inputs first.
+    if (f.softDeath && g_softEarlyFirst)
+        std::stable_sort(f.cands.begin(), f.cands.end(), [](Candidate const& a, Candidate const& b) {
+            if ((a.keep >= 0) != (b.keep >= 0)) return a.keep < 0;
+            return a.add.front().tick < b.add.front().tick;
+        });
     g_stack.push_back(std::move(f));
     tryNext();
 }
@@ -828,7 +862,12 @@ static void onSimDone() {
             float comfort = (float)setting<int64_t>("comfort-distance");
             int clearScore = (int)(std::clamp(g_job.minClear, 0.f, std::max(comfort, 0.f)) * 100.f);
             if (improved) f.partial.push_back({g_job.won ? INT_MAX : strong ? 1000000000 + clearScore : g_job.deathTick, ci});
-            else g_failed.insert(hashInputs(g_job.inputs));
+            else if (!g_job.softDeath) g_failed.insert(hashInputs(g_job.inputs));
+            if (f.softDeath && strong) g_relaxStreak = 0;
+            if (f.softDeath) {
+                f.softTried++;
+                if (g_job.softDeath && std::abs(g_job.deathTick - f.death) <= 2) f.softSame++;
+            }
             // Safety margin: before counting it as working, check it still works a few
             // frames earlier and later, so the macro isn't frame-perfect everywhere.
             if (strong && !g_job.won && margin > 0) {
