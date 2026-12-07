@@ -1,4 +1,5 @@
-static constexpr int AUTOSOLVER_SEED_EXPORT = 1;   // same as the seed the solver plays with
+static constexpr int AUTOSOLVER_SEED_EXPORT = 1;
+static constexpr int SLC_FRAME_SHIFT = 1;   // .slc frame = GD tick - 1   // same as the seed the solver plays with
 // Macro serializers (.json GDR1, .gdr GDR1 msgpack, .gdr2 via libGDR).
 // Needs: g_result (default macro), levelName(), levelID(). Included by main.cpp and tests/.
 #pragma once
@@ -105,7 +106,9 @@ static std::optional<std::vector<uint8_t>> exportSlc(std::vector<Input> const& m
         auto sorted = macro;
         std::stable_sort(sorted.begin(), sorted.end(), [](Input const& a, Input const& b) { return a.tick < b.tick; });
         for (auto const& in : sorted)
-            if (!actions.addAction((uint64_t)std::max(0, in.tick), AT::Jump, in.down, in.p2)) return std::nullopt;
+            // Silicate numbers frames one lower than GDR / GD's tick counter
+            // (GucciBot's converter: such macros die as saved, complete one frame later)
+            if (!actions.addAction((uint64_t)std::max(0, in.tick - SLC_FRAME_SHIFT), AT::Jump, in.down, in.p2)) return std::nullopt;
         slc::v3::Replay<> replay;
         replay.m_meta.m_tps = 240.0;
         replay.m_meta.m_seed = 1;

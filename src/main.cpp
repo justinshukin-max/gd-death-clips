@@ -458,6 +458,12 @@ class $modify(ASPlayLayer, PlayLayer) {
     void pauseGame(bool unfocused) { if (!isSolverLayer(this)) PlayLayer::pauseGame(unfocused); }
 
     void resetLevel() {
+        // Solving and macro playback always start at 0%: a start position (set in the
+        // editor or by a start-pos switcher mod) would put the player mid-level while
+        // the macro's tick 0 is the level's start.
+        bool ourStart = (isSolverLayer(this) || g_play == this) &&
+                        (!m_isPracticeMode || !m_checkpointArray || m_checkpointArray->count() == 0);
+        if (ourStart) m_startPosObject = nullptr;
         PlayLayer::resetLevel();
         // a respawn at the very start of the solved / played level: fixed random seed
         bool fromStart = !m_isPracticeMode || !m_checkpointArray || m_checkpointArray->count() == 0;
@@ -467,6 +473,21 @@ class $modify(ASPlayLayer, PlayLayer) {
         }
         if (g_play == this) {          // restart (pause menu or Replay): play the macro again
             g_playNext = 0;
+            // respawned at a practice checkpoint instead of the start: carry on from
+            // there (inputs before it already happened), holding whatever was held
+            int t = (int)m_gameState.m_currentProgress;
+            if (t > 0) {
+                bool held[2] = {false, false};
+                while (g_playNext < g_playMacro.size() && g_playMacro[g_playNext].tick <= t) {
+                    held[g_playMacro[g_playNext].p2] = g_playMacro[g_playNext].down;
+                    g_playNext++;
+                }
+                bool twoP = m_levelSettings && m_levelSettings->m_twoPlayerMode;
+                g_internalClick = true;
+                if (held[0]) GJBaseGameLayer::handleButton(true, 1, true);
+                if (held[1] && twoP) GJBaseGameLayer::handleButton(true, 1, false);
+                g_internalClick = false;
+            }
             g_playState = PlayState::Running;
             g_playEndShown = false;
             updatePlayLabel();

@@ -51,11 +51,11 @@ int main(int argc, char** argv) {
                             for (auto& act : a.m_actions) got.push_back({act.m_frame, act.m_holding, act.m_player2});
                     }, atom);
                 n = got.size();
-                std::vector<std::tuple<uint64_t, bool, bool>> want = {{10, true, false}, {11, false, false}, {50, true, true}, {50, true, false}, {300, false, false}, {301, false, true}};
+                std::vector<std::tuple<uint64_t, bool, bool>> want = {{9, true, false}, {10, false, false}, {49, true, true}, {49, true, false}, {299, false, false}, {300, false, true}};   // Silicate frames = GD tick - 1
                 ok = ok && got == want;
             }
         }
-        std::printf("%s .slc export reads back exactly with the Silicate library (%zu actions)\n", ok ? "PASS" : "FAIL", n);
+        std::printf("%s .slc export reads back with Silicate frame numbering (tick - 1) (%zu actions)\n", ok ? "PASS" : "FAIL", n);
         g_result = saved;
     }
 
