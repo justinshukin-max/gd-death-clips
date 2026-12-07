@@ -38,7 +38,12 @@ struct SafeExtra {
     std::unordered_map<int, int> items;
     std::unordered_set<int> timers;
     double timePlayed = 0;
+    uint64_t rngGlobal = 0, rngLayer = 0;   // random trigger state
 };
+// Random triggers: every attempt from the start uses this seed (solving, the final
+// check, Watch and Play alike), and safe points restore the random state, so a
+// level with random triggers behaves the same in every simulation and in playback.
+static constexpr uint64_t AUTOSOLVER_SEED = 1;
 #include "solver.inl"
 static void captureExtra(SafeExtra& e) {
     if (!g_pl) return;
@@ -47,6 +52,8 @@ static void captureExtra(SafeExtra& e) {
         e.timers = g_pl->m_effectManager->m_persistentTimerItemSet;
     }
     e.timePlayed = g_pl->m_timePlayed;
+    e.rngGlobal = GameToolbox::getfast_srand();
+    e.rngLayer = g_pl->m_randomSeed;
 }
 static void restoreExtra(SafeExtra const& e) {
     if (!g_pl) return;
@@ -55,6 +62,8 @@ static void restoreExtra(SafeExtra const& e) {
         g_pl->m_effectManager->m_persistentTimerItemSet = e.timers;
     }
     g_pl->m_timePlayed = e.timePlayed;
+    GameToolbox::fast_srand(e.rngGlobal);
+    g_pl->m_randomSeed = e.rngLayer;
 }
 
 static void solverMute(bool on) {
@@ -443,6 +452,12 @@ class $modify(ASPlayLayer, PlayLayer) {
 
     void resetLevel() {
         PlayLayer::resetLevel();
+        // a respawn at the very start of the solved / played level: fixed random seed
+        bool fromStart = !m_isPracticeMode || !m_checkpointArray || m_checkpointArray->count() == 0;
+        if (fromStart && (isSolverLayer(this) || g_play == this)) {
+            GameToolbox::fast_srand(AUTOSOLVER_SEED);
+            m_randomSeed = AUTOSOLVER_SEED;
+        }
         if (g_play == this) {          // restart (pause menu or Replay): play the macro again
             g_playNext = 0;
             g_playState = PlayState::Running;
