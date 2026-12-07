@@ -93,3 +93,26 @@ static std::optional<std::vector<uint8_t>> exportGdr2(std::vector<Input> const& 
     return res.unwrap();
 }
 
+
+// Silicate .slc (v3), the format Silicate and Antic's Counter (anticroom's
+// Silicate-based frame-window counter) work with. Ticks are 240 TPS.
+static std::optional<std::vector<uint8_t>> exportSlc(std::vector<Input> const& macro = g_result) {
+    try {
+        slc::v3::ActionAtom actions;
+        using AT = slc::v3::Action::ActionType;
+        auto sorted = macro;
+        std::stable_sort(sorted.begin(), sorted.end(), [](Input const& a, Input const& b) { return a.tick < b.tick; });
+        for (auto const& in : sorted)
+            if (!actions.addAction((uint64_t)std::max(0, in.tick), AT::Jump, in.down, in.p2)) return std::nullopt;
+        slc::v3::Replay<> replay;
+        replay.m_meta.m_tps = 240.0;
+        replay.m_meta.m_seed = 0;
+        replay.m_atoms.add(std::move(actions));
+        std::ostringstream out(std::ios::binary);
+        if (!replay.write(out)) return std::nullopt;
+        auto str = out.str();
+        return std::vector<uint8_t>(str.begin(), str.end());
+    } catch (...) {
+        return std::nullopt;
+    }
+}

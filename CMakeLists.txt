@@ -17,5 +17,8 @@ add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 CPMAddPackage("gh:maxnut/GDReplayFormat#d8d2f0b1193a46cdf47b413dc832616dd052b6a9")
 target_link_libraries(${PROJECT_NAME} libGDR)
+# Silicate .slc replay format (header-only; only the headers are used)
+CPMAddPackage(NAME slc GITHUB_REPOSITORY silicate-bot/slc GIT_TAG 56ca7e8e088ce3617ddab2fc606ee954bafc9d45 DOWNLOAD_ONLY YES)
+target_include_directories(${PROJECT_NAME} PRIVATE ${slc_SOURCE_DIR}/include)
 
 setup_geode_mod(${PROJECT_NAME})

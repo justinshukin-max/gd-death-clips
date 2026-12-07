@@ -11,6 +11,9 @@
 #include <vector>
 
 #include <gdr/gdr.hpp>
+#include <slc/formats/v3.hpp>
+#include <sstream>
+#include <variant>
 
 namespace fmt { using std::format; }
 
@@ -30,6 +33,32 @@ static void writeFile(const char* path, std::vector<uint8_t> const& b) {
 }
 
 int main(int argc, char** argv) {
+    {   // .slc (Silicate v3, for Antic's Counter): written by the slc library, read back by it
+        auto saved = g_result;
+        g_result = {{10, true}, {11, false}, {50, true, true}, {50, true}, {300, false}, {301, false, true}};
+        auto d = exportSlc();
+        bool ok = false; size_t n = 0;
+        if (d) {
+            std::string str(d->begin(), d->end());
+            std::istringstream in(str, std::ios::binary);
+            auto rep = slc::v3::Replay<>::read(in);
+            if (rep) {
+                ok = rep->m_meta.m_tps == 240.0 && rep->m_atoms.count() == 1;
+                std::vector<std::tuple<uint64_t, bool, bool>> got;
+                for (auto& atom : rep->m_atoms.m_atoms)
+                    std::visit([&](auto& a) {
+                        if constexpr (requires { a.m_actions; })
+                            for (auto& act : a.m_actions) got.push_back({act.m_frame, act.m_holding, act.m_player2});
+                    }, atom);
+                n = got.size();
+                std::vector<std::tuple<uint64_t, bool, bool>> want = {{10, true, false}, {11, false, false}, {50, true, true}, {50, true, false}, {300, false, false}, {301, false, true}};
+                ok = ok && got == want;
+            }
+        }
+        std::printf("%s .slc export reads back exactly with the Silicate library (%zu actions)\n", ok ? "PASS" : "FAIL", n);
+        g_result = saved;
+    }
+
     {   // timing windows go into the .json in the Precision Counter's format
         auto saved = g_result;
         g_result = {{10, true, false, 3, 5}, {11, false}};

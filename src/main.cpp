@@ -14,6 +14,8 @@
 #include <Geode/utils/file.hpp>
 
 #include <gdr/gdr.hpp>
+#include <slc/formats/v3.hpp>
+#include <sstream>
 
 #include <algorithm>
 #include <chrono>
@@ -520,6 +522,7 @@ static void exportAs(std::string const& ext, std::vector<Input> macro, std::stri
         bool ok = false;
         if (ext == "json") ok = file::writeString(path, exportJson(macro)).isOk();
         else if (ext == "gdr") ok = file::writeBinary(path, exportGdr1(macro)).isOk();
+        else if (ext == "slc") { if (auto d = exportSlc(macro)) ok = file::writeBinary(path, *d).isOk(); }
         else if (auto d = exportGdr2(macro)) ok = file::writeBinary(path, *d).isOk();
         Notification::create(ok ? "Macro exported!" : "Export failed", ok ? NotificationIcon::Success : NotificationIcon::Error)->show();
     });
@@ -574,17 +577,17 @@ protected:
         m_exportMenu->setPosition({size.width / 2, 36});
         m_exportMenu->setVisible(false);
         int i = 0;
-        for (auto ext : {"json", "gdr", "gdr2"}) {
-            auto spr = ButtonSprite::create(fmt::format(".{}", ext).c_str(), "goldFont.fnt", "GJ_button_01.png", 0.65f);
+        for (auto ext : {"json", "gdr", "gdr2", "slc"}) {
+            auto spr = ButtonSprite::create(fmt::format(".{}", ext).c_str(), "goldFont.fnt", "GJ_button_01.png", 0.6f);
             auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(SolverPopup::onExport));
             btn->setUserObject(CCString::create(ext));
-            btn->setPosition({-120.f + i * 72.f, 0});
+            btn->setPosition({-132.f + i * 58.f, 0});
             m_exportMenu->addChild(btn);
             ++i;
         }
         auto playSpr = ButtonSprite::create("Play", "goldFont.fnt", "GJ_button_02.png", 0.65f);
         auto playBtn = CCMenuItemSpriteExtra::create(playSpr, this, menu_selector(SolverPopup::onPlayMacro));
-        playBtn->setPosition({110.f, 0});
+        playBtn->setPosition({120.f, 0});
         m_exportMenu->addChild(playBtn);
         m_mainLayer->addChild(m_exportMenu);
 
@@ -597,14 +600,14 @@ protected:
         // Export So Far: the best attempt right now, in any format
         auto soFar = CCLabelBMFont::create("Export so far:", "goldFont.fnt");
         soFar->setScale(0.4f);
-        soFar->setPosition({-18.f, 0});
+        soFar->setPosition({-34.f, 0});
         m_watchMenu->addChild(soFar);
         int k = 0;
-        for (auto ext : {"json", "gdr", "gdr2"}) {
+        for (auto ext : {"json", "gdr", "gdr2", "slc"}) {
             auto b = CCMenuItemSpriteExtra::create(
                 ButtonSprite::create(fmt::format(".{}", ext).c_str(), "goldFont.fnt", "GJ_button_01.png", 0.5f), this, menu_selector(SolverPopup::onExportSoFar));
             b->setUserObject(CCString::create(ext));
-            b->setPosition({40.f + k * 46.f, 0});
+            b->setPosition({22.f + k * 42.f, 0});
             m_watchMenu->addChild(b);
             ++k;
         }
