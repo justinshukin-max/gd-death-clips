@@ -2,6 +2,8 @@
 // GD's API it needs. Included by main.cpp (real game) and by tests/ (a fake
 // level), so the exact same code is what gets tested.
 #pragma once
+#include <array>
+#include <cmath>
 #include <map>
 #include <memory>
 
@@ -37,9 +39,18 @@ enum CtxFlags : uint8_t { CTX_GROUND = 1, CTX_RING = 2, CTX_HOLDMODE = 4, CTX_RO
 // GD bumps its tick counter before or after a physics step.
 // prefixCount/prefixHash fingerprint the exact inputs already applied, so a safe
 // point is only reused by an attempt whose inputs are identical up to that point.
+// player state used to check that respawning at a safe point really restores the
+// game (some triggers' state isn't fully kept by GD's practice checkpoints)
+using StateSnap = std::array<float, 4>;
+static StateSnap stateSnapshot();   // defined by the game side / the test level
+static constexpr int TRACE_LEN = 24;
+
 struct SafePoint {
     int tick; int applied; CheckpointObject* cp; std::shared_ptr<SafeExtra> extra;
     size_t prefixCount = 0; uint64_t prefixHash = 0;
+    // what the run that made it did right after it (until its next input)
+    std::vector<std::pair<int, StateSnap>> trace;
+    int traceUntil = INT_MAX;
 };
 
 struct SimJob {
@@ -58,6 +69,11 @@ struct SimJob {
     // ticks where small physics steps are used (where the player is expected to die);
     // everywhere else big steps, so GD does its per-call visual work far less often
     int fineFrom = INT_MAX, fineTo = INT_MIN;
+    int changeTick = 0;
+    int traceIdx = -1;         // safe point this run is recording a trace for
+    int checkIdx = -1;         // safe point this run respawned at (trace is checked)
+    int checkUntil = INT_MIN;
+    bool desync = false;       // respawning there didn't restore the game exactly
     int wonAt = -1;            // tick the end was reached (anything after it doesn't count)
     bool softDeath = false;    // "died" by getting closer to a hazard than the kept distance
 };
@@ -203,6 +219,15 @@ static bool popSafe() {
     if (!ok) { abandonSafePoints("deleting the last checkpoint didn't behave as expected"); return false; }
     return true;
 }
+static std::vector<uint8_t> g_noSafe;   // ticks where checkpoints were found not to restore the game
+static long long g_desyncs = 0;
+static bool noSafeAt(int tick) { return tick >= 0 && (size_t)tick < g_noSafe.size() && g_noSafe[tick]; }
+static void forbidSafe(int from, int to) {
+    from = std::max(0, from);
+    if (to < from) return;
+    if ((size_t)to >= g_noSafe.size()) g_noSafe.resize(to + 1024, 0);
+    for (int t = from; t <= to; ++t) g_noSafe[t] = 1;
+}
 static void clearSafeFrom(int tick) {
     while (!g_safe.empty() && g_safe.back().applied >= tick) if (!popSafe()) return;
 }
@@ -221,6 +246,7 @@ static void pushSafeImpl(int tick) {
     if (!g_pl || !g_pl->m_isPracticeMode || !g_useSafe) return;
     if (!g_safe.empty() && tick <= g_safe.back().tick) return;   // stack stays in time order
     if (g_safe.size() >= 3000) return;
+    if (noSafeAt(tick)) return;
     if (!mirrorOk()) { abandonSafePoints("GD's checkpoint list changed unexpectedly"); return; }
     g_ourStore = true;
     g_checkpointsMade++;
@@ -232,6 +258,8 @@ static void pushSafeImpl(int tick) {
     auto extra = std::make_shared<SafeExtra>();
     captureExtra(*extra);
     g_safe.push_back(SafePoint{tick, g_job.lastBegin, cp, std::move(extra), g_job.next, g_job.appliedHash});
+    g_safe.back().traceUntil = g_job.next < g_job.inputs.size() ? g_job.inputs[g_job.next].tick : INT_MAX;
+    g_job.traceIdx = (int)g_safe.size() - 1;
     if (!mirrorOk()) abandonSafePoints("placing a checkpoint didn't behave as expected");
 }
 
@@ -289,10 +317,11 @@ static void startSimImpl(std::vector<Input> inputs, int changeTick, bool makeSaf
 static void startSim(std::vector<Input> inputs, int changeTick, bool makeSafe) {
     double t0 = now();
     startSimImpl(std::move(inputs), changeTick, makeSafe);
+    g_job.changeTick = changeTick;
     g_timeReload += now() - t0;
 }
 static void startSimImpl(std::vector<Input> inputs, int changeTick, bool makeSafe) {
-    (void)changeTick; (void)makeSafe;
+    (void)makeSafe;
     if (g_job.held) click(false);
     if (g_job.held2) click(false, true);
     g_job = SimJob{};
@@ -330,6 +359,10 @@ static void startSimImpl(std::vector<Input> inputs, int changeTick, bool makeSaf
                 g_job.appliedHash = sp.prefixHash;
                 if (heldAfter(g_job.inputs, sp.applied)) click(true);
                 if (g_twoPlayer && heldAfter(g_job.inputs, sp.applied, true)) click(true, true);
+                // check the respawn against what really happened after this point,
+                // until either run's next input
+                g_job.checkIdx = (int)g_safe.size() - 1;
+                g_job.checkUntil = std::min(sp.traceUntil, g_job.next < g_job.inputs.size() ? g_job.inputs[g_job.next].tick : INT_MAX) - 1;
                 return;
             }
             abandonSafePoints(fmt::format("checkpoint reload landed on tick {} instead of {}", t, sp.tick));
@@ -829,6 +862,23 @@ static void polishResult(bool passed) {
 }
 
 static void onSimDone() {
+    if (g_job.desync && g_job.checkIdx >= 0 && (size_t)g_job.checkIdx < g_safe.size()) {
+        // Respawning at this safe point didn't restore the game exactly (a trigger's
+        // state GD's checkpoint doesn't keep). Drop it, never place one in this
+        // stretch again, and run the same attempt from the previous good one.
+        int bad = g_safe[(size_t)g_job.checkIdx].tick;
+        int interval = std::max(1, (int)setting<int64_t>("safe-interval"));
+        forbidSafe(bad - interval, bad + interval);
+        while (g_safe.size() > (size_t)g_job.checkIdx) if (!popSafe()) break;
+        g_desyncs++;
+        g_lastSim.valid = false;
+        SimJob saved = g_job;
+        g_sims--;   // the rerun is the same attempt
+        startSim(std::move(saved.inputs), saved.changeTick, saved.makeSafe);
+        g_job.clearFrom = saved.clearFrom; g_job.clearTo = saved.clearTo;
+        g_job.fineFrom = saved.fineFrom; g_job.fineTo = saved.fineTo;
+        return;
+    }
     if (g_polish.on) {
         if (g_sims >= setting<int64_t>("max-sims")) { polishDone(); return; }
         polishResult(g_job.won && !g_job.dead);
@@ -1012,6 +1062,27 @@ static void solverTickBegin(int tick) {
 // after GD processed a physics tick: remember the situation, request safe points
 static void solverTickEnd(int tick) {
     recordCtx(tick);
+    if (!g_job.dead && (g_job.traceIdx >= 0 || g_job.checkIdx >= 0)) {
+        if (g_job.traceIdx >= 0 && (size_t)g_job.traceIdx < g_safe.size()) {
+            auto& sp = g_safe[(size_t)g_job.traceIdx];
+            if (tick > sp.tick && tick < sp.traceUntil - 1 && (int)sp.trace.size() < TRACE_LEN) sp.trace.push_back({tick, stateSnapshot()});
+            else if (tick > sp.tick) g_job.traceIdx = -1;
+        }
+        if (g_job.checkIdx >= 0 && (size_t)g_job.checkIdx < g_safe.size() && tick <= g_job.checkUntil) {
+            auto const& tr = g_safe[(size_t)g_job.checkIdx].trace;
+            // compare at the last recorded tick this run reaches before its inputs differ:
+            // a difference that fades out is harmless; one that's still there is a real desync
+            int lastT = INT_MIN;
+            for (auto const& e : tr) if (e.first <= g_job.checkUntil) lastT = e.first;
+            for (auto const& [t, snap] : tr) {
+                if (t != tick || t != lastT) continue;
+                auto now = stateSnapshot();
+                for (int k = 0; k < 4; ++k)
+                    if (std::abs(now[k] - snap[k]) > 1e-3f) { g_job.desync = true; g_job.dead = true; g_job.deathTick = tick; break; }
+                break;
+            }
+        }
+    }
     if (!g_job.dead && g_job.wonAt < 0 && (g_pl->m_levelEndAnimationStarted || g_pl->getCurrentPercent() >= 100.f))
         g_job.wonAt = tick;
     int interval = (int)setting<int64_t>("safe-interval");

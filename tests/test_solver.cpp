@@ -270,6 +270,7 @@ struct PlayLayer : GJBaseGameLayer {
 static void solverMute(bool) {}
 struct SafeExtra { int itemCount = 0; };
 #include "../src/solver.inl"
+static StateSnap stateSnapshot() { StateSnap s{}; if (g_pl) { s[0] = (float)g_pl->x; s[1] = (float)g_pl->y; s[2] = (float)g_pl->vy; s[3] = (float)g_pl->y2; } return s; }
 static bool isSolverLayer(void const* pl) { return g_pl == pl; }
 static void captureExtra(SafeExtra& e) { e.itemCount = g_pl->itemCount; }
 static void restoreExtra(SafeExtra const& e) { g_pl->itemCount = e.itemCount; }
@@ -347,7 +348,7 @@ static Outcome runSolve(Level const& lvl, int maxFrames = 2'000'000) {
     g_useSafe = setting<bool>("safe-points");
     K_slow = envOr("SLOW", 1); g_timeScale = envOr("TSCALE", 1);
     g_twoPlayer = lvl.twoPlayer; g_softEarlyFirst = envOr("EARLY", 1) != 0; SOFT_SAME = envOr("SAME", 1 << 30); SOFT_TRIES = envOr("TRIES", 200); g_relaxStreak = 0; g_otherPass = envOr("OTHER", 2); g_mergeInputs = envOr("MERGE", 1) != 0;
-    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softOff.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
+    g_ctx.clear(); g_ctx2.clear(); g_modeAt.clear(); g_softOff.clear(); g_noSafe.clear(); g_desyncs = 0; g_exactReason.clear(); g_T.clear(); g_stack.clear(); g_failed.clear();
     for (auto& m : g_offsetWins) m.clear();
     g_testing = g_verifying = false;
     g_polish = Polish{};
@@ -549,7 +550,7 @@ static int fuzz(int count) {
     std::mt19937 rng(777);
     int fails = 0, solved = 0, slow = 0; long long solvedSims = 0, solvedTicks = 0; double rob = 0;
     for (int n = 0; n < count; ++n) {
-        S_safe = rng() % 4 != 0; K_progressBeforePhysics = rng() % 2; K_drift = rng() % 4 == 0; K_tickMismatch = rng() % 6 == 0;
+        S_safe = rng() % 4 != 0; K_progressBeforePhysics = rng() % 2; K_drift = getenv("FORCEDRIFT") ? true : rng() % 4 == 0; K_tickMismatch = rng() % 6 == 0;
         S["ticks-per-batch"] = 1 + rng() % 12; S["safe-interval"] = 10 + rng() % 120; S["search-back"] = 20 + rng() % 120;
         S["lookahead"] = 5 + rng() % 100; S["max-sims"] = 60000;
         Level L; L.length = 400 + rng() % 900; L.modes.push_back({0, CUBE});
@@ -567,6 +568,7 @@ static int fuzz(int count) {
         bool ok = (o.phase == Phase::Done && o.replayOk) || o.phase == Phase::Failed || timedOut;
         bool clean = g_liveCheckpoints == 0 && o.leftoverObjects == 0;
         if (o.phase == Phase::Done) { solved++; solvedSims += o.sims; solvedTicks += o.ticks; rob += robustness(L, g_lastResult); }
+        if (getenv("XDEBUG")) std::printf("X %d desyncs=%lld reason=%s\n", n, g_desyncs, g_exactReason.c_str());
         if (getenv("FDEBUG")) std::printf("F %d %s safe=%d drift=%d mism=%d pb=%d %s\n", n, phaseName(o.phase), S_safe, K_drift, K_tickMismatch, K_progressBeforePhysics, o.msg.c_str());
         if (!ok || !clean) { fails++; std::printf("  [FAIL] fuzz %d: %s replay=%d live=%d leftover=%d %s\n", n, phaseName(o.phase), o.replayOk, g_liveCheckpoints, o.leftoverObjects, o.msg.c_str()); }
     }
