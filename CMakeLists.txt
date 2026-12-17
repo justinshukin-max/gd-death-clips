@@ -19,3 +19,5 @@ endif()
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 setup_geode_mod(${PROJECT_NAME})
+# the network file uses Winsock 2 directly; keep Geode's precompiled header (old winsock) out of it
+set_source_files_properties(src/mqtt.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
