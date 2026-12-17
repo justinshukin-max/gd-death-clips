@@ -10,6 +10,7 @@
 #include <Geode/modify/UILayer.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/binding/TeleportPortalObject.hpp>
+#include "projection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -152,12 +153,67 @@ static bool squareHits(GameObject* o, CCPoint p, float h) {
     return true;
 }
 
+// ---------- screen <-> level ----------
+
+// Invisible node inside the level. When the game draws it, it records the exact
+// matrices the level is drawn with (camera, zoom, screen rotation, mirror flips,
+// 3D flip animation), so the mouse maps to exactly what's under it on screen.
+class CoopProbe : public CCNode {
+public:
+    coop::Projection proj;
+    static CoopProbe* create() {
+        auto r = new CoopProbe();
+        if (r->init()) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+    void draw() override {
+        kmMat4 mv, pr, m;
+        kmGLGetMatrix(KM_GL_MODELVIEW, &mv);
+        kmGLGetMatrix(KM_GL_PROJECTION, &pr);
+        kmMat4Multiply(&m, &pr, &mv);
+        auto win = CCDirector::get()->getWinSize();
+        proj.set(m.mat, win.width, win.height);
+    }
+};
+
+static bool g_mirrorMode = false;
+static bool g_overlayPaused = false;
+static CCPoint g_overlayCenter = CCPoint(0, 0);
+
+// The mouse box, drawn on top of the screen (not inside the level), so it is
+// always exactly at the mouse. While paused it keeps following the mouse.
+class CoopDotOverlay : public CCDrawNode {
+public:
+    static CoopDotOverlay* create() {
+        auto r = new CoopDotOverlay();
+        if (r->init()) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+    void visit() override {
+        auto pl = PlayLayer::get();
+        if (pl && pl->m_isPaused && g_overlayPaused) {
+            auto win = CCDirector::get()->getWinSize();
+            CCPoint m = geode::cocos::getMousePos();
+            m.x = std::clamp(m.x, 0.f, win.width);
+            m.y = std::clamp(m.y, 0.f, win.height);
+            if (g_mirrorMode) m = CCPoint(win.width - m.x, win.height - m.y);
+            this->setPosition(m - g_overlayCenter);
+        } else {
+            this->setPosition(CCPoint(0, 0));
+        }
+        CCDrawNode::visit();
+    }
+};
+
 // ---------- the co-op run ----------
 
 class $modify(CoopPlayLayer, PlayLayer) {
     struct Fields {
         int mode = -1;
-        CCDrawNode* dot = nullptr;
+        CoopDotOverlay* dot = nullptr;
+        CoopProbe* probe = nullptr;
         CCDrawNode* ring = nullptr;      // tether / keep-away ring around player 1
         CCClippingNode* dark = nullptr;  // flashlight
         CCDrawNode* light = nullptr;
@@ -173,7 +229,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
 
         float grace = 0.f;
         bool warpPending = true;
-        bool resumeWarp = false;
+        bool resumeSnap = false;
         bool dotDead = false;
         CCPoint dotScreen = CCPoint(0, 0);
         CCPoint lastPlayerPos = CCPoint(0, 0);
@@ -204,9 +260,14 @@ class $modify(CoopPlayLayer, PlayLayer) {
         auto const& d = def();
         auto win = CCDirector::get()->getWinSize();
 
-        f->dot = CCDrawNode::create();
+        f->probe = CoopProbe::create();
+        f->probe->setID("coop-probe"_spr);
+        m_objectLayer->addChild(f->probe, 9999);
+        f->dot = CoopDotOverlay::create();
         f->dot->setID("coop-dot"_spr);
-        m_objectLayer->addChild(f->dot, 9999);
+        this->addChild(f->dot, 1001);
+        g_mirrorMode = def().mirror;
+        g_overlayPaused = true;
 
         if (d.tether || d.keepAway) {
             f->ring = CCDrawNode::create();
@@ -257,12 +318,12 @@ class $modify(CoopPlayLayer, PlayLayer) {
         f->stillTime = 0.f;
     }
 
-    // After unpausing, put the mouse back where the dot was and give a moment to grab it
+    // After unpausing, the box (which followed the mouse while paused) gets a moment of safety
     void resume() {
         PlayLayer::resume();
         auto f = m_fields.self();
         if (f->mode < 0) return;
-        f->resumeWarp = true;
+        f->resumeSnap = true;
         f->grace = std::max(f->grace, 0.4f);
         f->stillTime = 0.f;
     }
@@ -279,6 +340,18 @@ class $modify(CoopPlayLayer, PlayLayer) {
     CCPoint toScreen(CCNode* n) {
         if (!n || !n->getParent()) return CCPoint(0, 0);
         return n->getParent()->convertToWorldSpace(n->getPosition());
+    }
+    CCPoint screenToLevel(CCPoint sp) {
+        auto f = m_fields.self();
+        double x, y;
+        if (f->probe && f->probe->proj.toLevel(sp.x, sp.y, x, y)) return CCPoint((float)x, (float)y);
+        return m_objectLayer->convertToNodeSpace(sp);
+    }
+    CCPoint levelToScreen(CCPoint lp) {
+        auto f = m_fields.self();
+        double x, y;
+        if (f->probe && f->probe->proj.toScreen(lp.x, lp.y, x, y)) return CCPoint((float)x, (float)y);
+        return m_objectLayer->convertToWorldSpace(lp);
     }
     // mouse position <-> dot position on screen (Mirror flips it)
     CCPoint flipIfMirror(CCPoint p) {
@@ -384,7 +457,9 @@ class $modify(CoopPlayLayer, PlayLayer) {
     }
 
     // state: 0 normal, 1 safe, 2 dead, 3-5 keep-moving warnings
-    void redrawDot(float size, int state) {
+    // Draws the box exactly where its hitbox is on screen (follows flips/rotation/zoom).
+    // state: 0 normal, 1 safe, 2 dead, 3-5 keep-moving warnings
+    void drawDot(CCPoint dotPos, float size, int state) {
         auto f = m_fields.self();
         f->dot->clear();
         float h = size / 2.f;
@@ -393,18 +468,23 @@ class $modify(CoopPlayLayer, PlayLayer) {
         if (state == 1) { fill.a = 0.4f; edge.a = 0.5f; }
         if (state == 2) fill = ccColor4F{1.f, 0.2f, 0.2f, 0.9f};
         if (state >= 3) { float t = (state - 2) / 3.f; fill = ccColor4F{0.2f + 0.8f * t, 0.6f - 0.1f * t, 1.f - 0.9f * t, 0.9f}; }
-        f->dot->drawCircle(CCPoint(0, 0), std::max(h, 4.f), fill, 1.5f, edge, 24);
-        if (setting<bool>("show-hitbox")) {
-            CCPoint sq[4] = {CCPoint(-h, -h), CCPoint(h, -h), CCPoint(h, h), CCPoint(-h, h)};
-            f->dot->drawPolygon(sq, 4, ccColor4F{0.f, 0.f, 0.f, 0.f}, 0.75f, ccColor4F{0.f, 1.f, 0.4f, 0.9f});
-        }
+        CCPoint corners[4] = {
+            levelToScreen(dotPos + CCPoint(-h, -h)), levelToScreen(dotPos + CCPoint(h, -h)),
+            levelToScreen(dotPos + CCPoint(h, h)), levelToScreen(dotPos + CCPoint(-h, h)),
+        };
+        CCPoint center = f->dotScreen;
+        float rad = 0.f;
+        for (auto& c : corners) rad += ccpDistance(c, center);
+        rad = std::max(rad / 4.f * 0.75f, 4.f);
+        f->dot->drawCircle(center, rad, fill, 1.5f, edge, 24);
+        if (setting<bool>("show-hitbox"))
+            f->dot->drawPolygon(corners, 4, ccColor4F{0.f, 0.f, 0.f, 0.f}, 0.75f, ccColor4F{0.f, 1.f, 0.4f, 0.9f});
+        g_overlayCenter = center;
     }
 
     void killBoth(GameObject* hit, float size) {
         auto f = m_fields.self();
         f->dotDead = true;
-        redrawDot(size, 2);
-        f->drawnState = 2;
         this->destroyPlayer(m_player1, hit);
     }
 
@@ -419,8 +499,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
         f->fullTimer -= dt;
         if (f->grace > 0.f) f->grace -= dt;
 
-        CCPoint playerScreen = toScreen(m_player1);
         CCPoint playerPos = toObjectLayer(m_player1);
+        CCPoint playerScreen = levelToScreen(playerPos);
 
         // Player 1's portals, orbs and pads never move the mouse. The only exception is
         // Tether: if player 1 teleports far away, the mouse gets a moment to catch up
@@ -437,19 +517,16 @@ class $modify(CoopPlayLayer, PlayLayer) {
             f->dotScreen = playerScreen;
             geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
             f->warpPending = false;
-            f->resumeWarp = false;
+            f->resumeSnap = false;
             f->stillAnchor = f->dotScreen;
             f->stillTime = 0.f;
         } else if (placed) {
-        } else if (f->resumeWarp) {
-            geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
-            f->resumeWarp = false;
         } else {
             CCPoint m = geode::cocos::getMousePos();
             m.x = std::clamp(m.x, 0.f, win.width);   // the dot can't leave the screen
             m.y = std::clamp(m.y, 0.f, win.height);
             CCPoint target = flipIfMirror(m);
-            if (d.slippery) {
+            if (d.slippery && !f->resumeSnap) {
                 float k = 1.f - std::exp(-dt * 5.f);
                 f->dotScreen = f->dotScreen + (target - f->dotScreen) * k;
             } else {
@@ -457,7 +534,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
             }
         }
 
-        CCPoint dotPos = m_objectLayer->convertToNodeSpace(f->dotScreen);
+        f->resumeSnap = false;
+        CCPoint dotPos = screenToLevel(f->dotScreen);
         // the mouse touching a blue teleport portal comes out of its orange one
         if (!placed && f->tpCooldown <= 0.f) {
             float h = (float)setting<int64_t>("dot-size") / 2.f;
@@ -469,17 +547,16 @@ class $modify(CoopPlayLayer, PlayLayer) {
                 CCRect const& r2 = out->getObjectRect();
                 CCPoint rel = dotPos - CCPoint(r.getMidX(), r.getMidY());
                 dotPos = CCPoint(r2.getMidX(), r2.getMidY()) + rel;
-                f->dotScreen = m_objectLayer->convertToWorldSpace(dotPos);
+                f->dotScreen = levelToScreen(dotPos);
                 f->dotScreen.x = std::clamp(f->dotScreen.x, 0.f, win.width);
                 f->dotScreen.y = std::clamp(f->dotScreen.y, 0.f, win.height);
-                dotPos = m_objectLayer->convertToNodeSpace(f->dotScreen);
+                dotPos = screenToLevel(f->dotScreen);
                 geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
                 f->tpCooldown = 0.3f;
                 f->grace = std::max(f->grace, 0.25f);
                 break;
             }
         }
-        f->dot->setPosition(dotPos);
         if (f->ring) f->ring->setPosition(playerPos);
         if (f->light) f->light->setPosition(this->convertToNodeSpace(f->dotScreen));
 
@@ -500,11 +577,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         int state = f->dotDead ? 2 : safe ? 1 : 0;
         if (state == 0 && d.keepMoving && f->stillTime > stillLimit * 0.4f)
             state = 3 + std::min(2, (int)((f->stillTime / stillLimit - 0.4f) / 0.2f));
-        if (size != f->drawnSize || state != f->drawnState) {
-            redrawDot(size, state);
-            f->drawnSize = size;
-            f->drawnState = state;
-        }
+        drawDot(dotPos, size, state); // every frame: the screen can flip or rotate any time
 
         if (!alive) return;
         refreshObstacles(dotPos.x);
