@@ -532,7 +532,10 @@ class $modify(CoopPlayLayer, PlayLayer) {
 
     void resetLevel() {
         auto f = m_fields.self();
-        if (f->online && g_follower && !g_internalReset) return; // restart together with the main player
+        // followers restart together with the main player (not on their own death or the R key);
+        // the game's own restart while the level is starting up still goes through
+        if (f->online && g_follower && !g_internalReset &&
+            ((m_player1 && m_player1->m_isDead) || m_gameState.m_currentProgress > 0)) return;
         if (f->online && g_onlineMain) { g_ses.sendReset(); flushNet(); }
         f->sentDeath = false;
         PlayLayer::resetLevel();
