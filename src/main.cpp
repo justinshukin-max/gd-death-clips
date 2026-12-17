@@ -8,11 +8,20 @@
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/modify/UILayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/ui/Popup.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <Geode/ui/Notification.hpp>
 #include <Geode/binding/TeleportPortalObject.hpp>
 #include "projection.hpp"
+#include "mqtt.hpp"
+#include "session.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <map>
+#include <random>
 #include <cmath>
 #include <functional>
 #include <unordered_map>
@@ -55,6 +64,185 @@ static constexpr int kModeCount = sizeof(kModes) / sizeof(kModes[0]);
 static int g_nextMode = -1;       // set by the Co-op button, read once by PlayLayer::init
 static bool g_coopActive = false; // the current PlayLayer is a co-op run
 static bool g_coopPress = false;  // inside the Co-op button's own onPlay call
+
+// ---------- online ----------
+// Rooms and sync go through a free public MQTT server (see mqtt.cpp / session.hpp).
+static coopnet::Mqtt* g_net = nullptr;
+static coopnet::Session g_ses;
+static bool g_nextOnline = false;  // the level about to open is an online game
+static bool g_onlineRun = false;   // the current level is an online game
+static bool g_follower = false;    // this game follows the main player's (mouse player or watcher)
+static bool g_onlineMain = false;  // this player is the main player
+static int g_internalPress = 0;    // presses we replay for the main player
+static bool g_internalReset = false;
+static coopnet::Snap g_lastSnap{0, 0, 0, 0, 0};
+
+static double netNow() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+static void pumpNet();
+
+class NetTicker : public CCNode {
+public:
+    static NetTicker* create() {
+        auto r = new NetTicker();
+        if (r->init()) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+    void update(float) override { pumpNet(); }
+};
+static NetTicker* g_ticker = nullptr;
+
+static void ensureNet() {
+    if (g_net) return;
+    std::random_device rd;
+    std::mt19937 rng(rd() ^ (unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+    g_ses.myId = "jc" + coopnet::randomCode(10, rng);
+    g_ses.myCode = coopnet::randomCode(5, rng);
+    g_ses.myName = coopnet::cleanName(GameManager::get()->m_playerName);
+    g_net = new coopnet::Mqtt();
+    // If this game closes or crashes, the server removes our room from the list by itself.
+    g_net->start({{"broker.emqx.io", 1883}, {"broker.hivemq.com", 1883}}, g_ses.myId,
+                 coopnet::Session::listTopic(g_ses.myCode), "", true);
+    g_ticker = NetTicker::create();
+    g_ticker->retain();
+    CCDirector::get()->getScheduler()->scheduleUpdateForTarget(g_ticker, 0, false);
+}
+
+static void flushNet() {
+    if (!g_net) return;
+    for (auto& f : g_ses.subs) g_net->subscribe(f);
+    for (auto& f : g_ses.unsubs) g_net->unsubscribe(f);
+    for (auto& o : g_ses.out) g_net->publish(o.topic, o.payload, o.retain);
+    g_ses.subs.clear();
+    g_ses.unsubs.clear();
+    g_ses.out.clear();
+}
+
+static void notify(std::string const& text, NotificationIcon icon = NotificationIcon::Info) {
+    if (auto n = Notification::create(text, icon, 3.f)) n->show();
+}
+
+static void pumpNet() {
+    if (!g_net) return;
+    double now = netNow();
+    for (auto& m : g_net->drain()) g_ses.handle(m.topic, m.payload, now);
+    g_ses.tick(now);
+    flushNet();
+
+    if (!g_ses.closedReason.empty()) {
+        notify(g_ses.closedReason, NotificationIcon::Warning);
+        g_ses.closedReason.clear();
+    }
+    if (g_ses.quitRequest) {
+        g_ses.quitRequest = false;
+        if (auto pl = PlayLayer::get(); pl && g_onlineRun && g_follower) {
+            notify("The main player left the level.");
+            pl->onQuit();
+        }
+    }
+    if (g_ses.startRequest) {
+        g_ses.startRequest = false;
+        if (PlayLayer::get()) return; // already playing
+        auto scene = CCDirector::get()->getRunningScene();
+        LevelInfoLayer* page = scene ? scene->getChildByType<LevelInfoLayer>(0) : nullptr;
+        if (page && page->m_level && page->m_level->m_levelID.value() == g_ses.level) {
+            g_nextMode = std::clamp(g_ses.mode, 0, kModeCount - 1);
+            g_nextOnline = true;
+            g_coopPress = true;
+            page->onPlay(page);
+            g_coopPress = false;
+        } else {
+            notify(fmt::format("The game started! Open \"{}\" (ID {}) to join.", g_ses.levelName, g_ses.level), NotificationIcon::Warning);
+        }
+    }
+}
+
+// ---------- online: following the main player ----------
+// Everyone except the main player runs the same level a little behind and never past
+// the last tick the main player reported, so each of the main player's inputs is
+// pressed on exactly the same tick it happened on.
+class $modify(CoopBaseLayer, GJBaseGameLayer) {
+    bool isOnlineRun() {
+        auto pl = PlayLayer::get();
+        return g_onlineRun && pl && static_cast<GJBaseGameLayer*>(pl) == this;
+    }
+    void update(float dt) {
+        if (g_follower && isOnlineRun()) {
+            int cur = (int)m_gameState.m_currentProgress;
+            if (g_ses.takeReset(cur, m_player1 && m_player1->m_isDead)) {
+                g_internalReset = true;
+                PlayLayer::get()->resetLevel();
+                g_internalReset = false;
+                return;
+            }
+            int allowed = g_ses.allowedTicks(cur);
+            if (allowed <= 0) return; // wait for the main player
+            float tw = m_gameState.m_timeWarp > 0.f ? m_gameState.m_timeWarp : 1.f;
+            float catchUp = allowed > 120 ? 1.5f : 1.f; // fell far behind: catch up a little
+            dt = std::min(dt * catchUp, (float)allowed / (240.f * tw));
+        }
+        GJBaseGameLayer::update(dt);
+    }
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        bool run = isOnlineRun();
+        if (run && g_follower) {
+            for (auto const& ip : g_ses.inputsFor((int)m_gameState.m_currentProgress)) {
+                g_internalPress++;
+                GJBaseGameLayer::handleButton(ip.down, ip.button, ip.p1);
+                g_internalPress--;
+            }
+        }
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if (!run || isHalfTick || !m_player1) return;
+        int tick = (int)m_gameState.m_currentProgress;
+        if (g_onlineMain) {
+            g_lastSnap = {tick, m_player1->m_position.x, m_player1->m_position.y, m_player1->getRotation(), m_player1->m_yVelocity};
+        } else if (g_follower && !m_player1->m_isDead) {
+            // safety net: if this game ever drifts from the main player's, snap back
+            coopnet::Snap sn;
+            if (g_ses.snapFor(tick, sn)) {
+                auto p = m_player1;
+                if (std::fabs(p->m_position.x - sn.x) > 6.f || std::fabs(p->m_position.y - sn.y) > 6.f) {
+                    p->m_position = CCPoint(sn.x, sn.y);
+                    p->setPosition(p->m_position);
+                    p->m_yVelocity = sn.yv;
+                }
+            }
+        }
+    }
+    void handleButton(bool down, int button, bool isPlayer1) {
+        if (g_follower && g_internalPress == 0 && isOnlineRun()) return; // only the main player controls player 1
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+};
+
+// The main player's inputs are sent with the exact tick they took effect on.
+class $modify(CoopPlayerObject, PlayerObject) {
+    void sendIt(bool down, PlayerButton b) {
+        if (!g_onlineRun || !g_onlineMain) return;
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+        bool two = pl->m_levelSettings && pl->m_levelSettings->m_twoPlayerMode;
+        bool isP2 = this == pl->m_player2;
+        if (this != pl->m_player1 && !(two && isP2)) return;
+        g_ses.sendInput((int)pl->m_gameState.m_currentProgress, down, (int)b, !isP2);
+        flushNet(); // right away, not next frame
+    }
+    bool pushButton(PlayerButton b) {
+        bool r = PlayerObject::pushButton(b);
+        sendIt(true, b);
+        return r;
+    }
+    bool releaseButton(PlayerButton b) {
+        bool r = PlayerObject::releaseButton(b);
+        sendIt(false, b);
+        return r;
+    }
+};
 
 // ---------- geometry ----------
 
@@ -244,6 +432,17 @@ class $modify(CoopPlayLayer, PlayLayer) {
 
         float drawnSize = -1.f;
         int drawnState = -1;
+
+        // online
+        bool online = false;
+        bool ownDot = true;       // false for the online main player / watchers
+        int role = 0;
+        float sendTimer = 0.f;
+        float waitTime = 0.f;
+        bool sentDeath = false;
+        std::map<std::string, CCLabelBMFont*> nameLabels;
+        CCLabelBMFont* info = nullptr;
+        float infoTime = 0.f;
     };
 
     static constexpr float kBucket = 150.f;
@@ -254,12 +453,24 @@ class $modify(CoopPlayLayer, PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         int mode = g_nextMode;
         g_nextMode = -1;
+        bool online = g_nextOnline && g_ses.inRoom();
+        g_nextOnline = false;
         g_coopActive = mode >= 0 && mode < kModeCount;
+        g_onlineRun = g_follower = g_onlineMain = false;
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
         if (!g_coopActive) return true;
 
         auto f = m_fields.self();
         f->mode = mode;
+        f->online = online;
+        if (online) {
+            f->role = g_ses.myRole();
+            f->ownDot = f->role == coopnet::RoleMouse;
+            g_onlineRun = true;
+            g_onlineMain = f->role == coopnet::RoleMain;
+            g_follower = !g_onlineMain;
+            g_ses.resetGame();
+        }
         auto const& d = def();
         auto win = CCDirector::get()->getWinSize();
 
@@ -270,7 +481,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         f->dot->setID("coop-dot"_spr);
         this->addChild(f->dot, 1001);
         g_mirrorMode = def().mirror;
-        g_overlayPaused = true;
+        g_overlayPaused = f->ownDot;
 
         if (d.tether || d.keepAway) {
             f->ring = CCDrawNode::create();
@@ -286,7 +497,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
             }
         }
 
-        if (d.flashlight) {
+        if (d.flashlight && (!online || g_onlineMain)) {
             f->light = CCDrawNode::create();
             float rad = (float)setting<int64_t>("light-radius");
             f->light->drawDot(CCPoint(0, 0), rad, ccColor4F{1.f, 1.f, 1.f, 1.f});
@@ -297,12 +508,21 @@ class $modify(CoopPlayLayer, PlayLayer) {
             this->addChild(f->dark, 900);
         }
 
-        f->label = CCLabelBMFont::create(fmt::format("Co-op: {}", d.name).c_str(), "goldFont.fnt");
+        std::string title = fmt::format("Co-op: {}", d.name);
+        if (online)
+            title = fmt::format("Online Co-op: {}  -  you: {}", d.name, coopnet::roleName(f->role));
+        f->label = CCLabelBMFont::create(title.c_str(), "goldFont.fnt");
         f->label->setScale(0.45f);
         f->label->setOpacity(170);
         f->label->setPosition(CCPoint(win.width / 2.f, win.height - 12.f));
         f->label->setID("coop-label"_spr);
         this->addChild(f->label, 1000);
+
+        f->info = CCLabelBMFont::create("", "bigFont.fnt");
+        f->info->setScale(0.45f);
+        f->info->setPosition(CCPoint(win.width / 2.f, win.height - 34.f));
+        f->info->setID("coop-info"_spr);
+        this->addChild(f->info, 1000);
 
         f->grace = graceTime();
         f->warpPending = true;
@@ -311,8 +531,11 @@ class $modify(CoopPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
-        PlayLayer::resetLevel();
         auto f = m_fields.self();
+        if (f->online && g_follower && !g_internalReset) return; // restart together with the main player
+        if (f->online && g_onlineMain) { g_ses.sendReset(); flushNet(); }
+        f->sentDeath = false;
+        PlayLayer::resetLevel();
         if (f->mode < 0) return;
         f->grace = graceTime();
         f->warpPending = true;
@@ -334,8 +557,92 @@ class $modify(CoopPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
+        if (m_fields->online && g_onlineMain) { g_ses.sendQuit(); flushNet(); }
         g_coopActive = false;
+        g_onlineRun = g_follower = g_onlineMain = false;
         PlayLayer::onQuit();
+    }
+
+    // online games follow one attempt at a time from the start, so no practice mode
+    void togglePracticeMode(bool practice) {
+        if (m_fields->online && practice) {
+            notify("Practice mode isn't available in online co-op.", NotificationIcon::Warning);
+            return;
+        }
+        PlayLayer::togglePracticeMode(practice);
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* obj) {
+        PlayLayer::destroyPlayer(player, obj);
+        auto f = m_fields.self();
+        if (f->online && g_onlineMain && !f->sentDeath && m_player1 && m_player1->m_isDead) {
+            f->sentDeath = true;
+            g_ses.sendDeath((int)m_gameState.m_currentProgress);
+            flushNet();
+        }
+    }
+
+    void showInfo(std::string const& text, float secs) {
+        auto f = m_fields.self();
+        if (!f->info) return;
+        f->info->setString(text.c_str());
+        f->infoTime = secs;
+    }
+
+    // other players' mice, drawn where they are in the level
+    void drawRemoteMice() {
+        auto f = m_fields.self();
+        float size = (float)setting<int64_t>("dot-size");
+        std::unordered_set<std::string> seen;
+        for (auto const& [id, m] : g_ses.mice) {
+            if (id == g_ses.myId) continue;
+            seen.insert(id);
+            CCPoint sp = levelToScreen(CCPoint(m.x, m.y));
+            CCPoint edge = levelToScreen(CCPoint(m.x + size / 2.f, m.y));
+            float rad = std::max(ccpDistance(sp, edge), 4.f);
+            f->dot->drawCircle(sp, rad, ccColor4F{1.f, 0.55f, 0.1f, 0.9f}, 1.5f, ccColor4F{1.f, 1.f, 1.f, 1.f}, 24);
+            auto& lbl = f->nameLabels[id];
+            if (!lbl) {
+                lbl = CCLabelBMFont::create(m.name.c_str(), "chatFont.fnt");
+                lbl->setScale(0.55f);
+                this->addChild(lbl, 1002);
+            }
+            lbl->setPosition(sp + CCPoint(0.f, rad + 8.f));
+        }
+        for (auto it = f->nameLabels.begin(); it != f->nameLabels.end();) {
+            if (!seen.count(it->first)) { it->second->removeFromParent(); it = f->nameLabels.erase(it); }
+            else ++it;
+        }
+    }
+
+    // online bookkeeping each frame; returns false when this player has no mouse of their own
+    bool onlineFrame(float dt) {
+        auto f = m_fields.self();
+        if (f->infoTime > 0.f) { f->infoTime -= dt; if (f->infoTime <= 0.f && f->info) f->info->setString(""); }
+        if (g_onlineMain) {
+            f->sendTimer -= dt;
+            if (f->sendTimer <= 0.f) { // let everyone else advance up to here
+                g_ses.sendWatermark(g_lastSnap);
+                f->sendTimer = 1.f / 90.f;
+            }
+            if (g_ses.killRequest) {
+                g_ses.killRequest = false;
+                if (m_player1 && !m_player1->m_isDead && !m_hasCompletedLevel) {
+                    showInfo(fmt::format("{}'s mouse hit something!", g_ses.killedBy), 2.f);
+                    this->destroyPlayer(m_player1, nullptr);
+                }
+            }
+        } else {
+            int allowed = g_ses.allowedTicks((int)m_gameState.m_currentProgress);
+            f->waitTime = (allowed <= 0 && m_player1 && !m_player1->m_isDead) ? f->waitTime + dt : 0.f;
+            if (f->waitTime > 0.6f) showInfo(fmt::format("Waiting for {}...", g_ses.nameOf(g_ses.mainId())), 0.3f);
+        }
+        if (!f->ownDot) {
+            f->dot->clear();
+            drawRemoteMice();
+            return false;
+        }
+        return true;
     }
 
     CCPoint toObjectLayer(CCNode* n) {
@@ -490,6 +797,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
     void killBoth(GameObject* hit, float size) {
         auto f = m_fields.self();
         f->dotDead = true;
+        if (f->online) { g_ses.sendKill((int)m_gameState.m_currentProgress); flushNet(); }
         this->destroyPlayer(m_player1, hit);
     }
 
@@ -497,6 +805,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         PlayLayer::postUpdate(dt);
         auto f = m_fields.self();
         if (f->mode < 0 || !f->dot || !m_player1 || !m_player1->getParent()) return;
+        if (f->online && !onlineFrame(dt)) return;
         auto const& d = def();
         auto win = CCDirector::get()->getWinSize();
 
@@ -589,6 +898,14 @@ class $modify(CoopPlayLayer, PlayLayer) {
         if (state == 0 && d.keepMoving && f->stillTime > stillLimit * 0.4f)
             state = 3 + std::min(2, (int)((f->stillTime / stillLimit - 0.4f) / 0.2f));
         drawDot(dotPos, size, state); // every frame: the screen can flip or rotate any time
+        if (f->online) {
+            drawRemoteMice();
+            f->sendTimer -= dt;
+            if (f->sendTimer <= 0.f) {
+                g_ses.sendMouse((int)m_gameState.m_currentProgress, dotPos.x, dotPos.y);
+                f->sendTimer = 1.f / 60.f;
+            }
+        }
 
         if (!alive) return;
         refreshObstacles(dotPos.x);
@@ -618,7 +935,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
 // Mouse clicks don't make player 1 jump during co-op
 class $modify(CoopUILayer, UILayer) {
     bool ccTouchBegan(CCTouch* touch, CCEvent* event) {
-        if (g_coopActive && PlayLayer::get() && setting<bool>("block-clicks")) return false;
+        if (g_coopActive && PlayLayer::get() && setting<bool>("block-clicks") && !(g_onlineRun && g_onlineMain)) return false;
         return UILayer::ccTouchBegan(touch, event);
     }
 };
@@ -701,6 +1018,354 @@ public:
     }
 };
 
+// ---------- online menus ----------
+
+static CCMenuItemSpriteExtra* textButton(char const* text, CCObject* target, SEL_MenuHandler sel, char const* bg = "GJ_button_01.png", float scale = 0.6f) {
+    return CCMenuItemSpriteExtra::create(ButtonSprite::create(text, "goldFont.fnt", bg, scale), target, sel);
+}
+static CCLabelBMFont* smallLabel(std::string const& text, float scale = 0.55f, char const* font = "chatFont.fnt") {
+    auto l = CCLabelBMFont::create(text.c_str(), font);
+    l->setScale(scale);
+    return l;
+}
+
+// The room you're in: players and their roles, the mode, Start / Leave.
+class RoomPopup : public Popup {
+protected:
+    int m_pageLevel = 0;
+    std::string m_pageLevelName;
+    CCNode* m_body = nullptr;
+    std::string m_sig;
+
+    bool initRoom(int pageLevel, std::string pageLevelName) {
+        if (!Popup::init(420.f, 290.f)) return false;
+        m_pageLevel = pageLevel;
+        m_pageLevelName = std::move(pageLevelName);
+        this->setTitle(fmt::format("Room {}", g_ses.code));
+        m_body = CCNode::create();
+        m_mainLayer->addChild(m_body);
+        this->schedule(schedule_selector(RoomPopup::onTick), 0.2f);
+        rebuild();
+        return true;
+    }
+
+    std::string signature() {
+        std::string sig = fmt::format("{}|{}|{}|{}|{}|{}", g_ses.code, g_ses.mode, g_ses.isHost, g_ses.level, g_ses.started, g_net ? (int)g_net->state() : -1);
+        for (auto const& p : g_ses.peers) sig += fmt::format("|{},{},{}", p.id, p.role, p.name);
+        return sig;
+    }
+
+    void onTick(float) {
+        if (!g_ses.inRoom()) { Popup::onClose(nullptr); return; }
+        auto sig = signature();
+        if (sig != m_sig) rebuild();
+    }
+
+    void rebuild() {
+        m_sig = signature();
+        m_body->removeAllChildren();
+        auto size = m_mainLayer->getContentSize();
+        float cx = size.width / 2.f;
+
+        std::string lvl = g_ses.levelName.empty() ? "..." : g_ses.levelName;
+        auto lvlLbl = smallLabel(fmt::format("Level: {} (ID {})", lvl, g_ses.level), 0.6f);
+        lvlLbl->setPosition(CCPoint(cx, size.height - 46.f));
+        m_body->addChild(lvlLbl);
+        if (g_ses.level && g_ses.level != m_pageLevel) {
+            auto warn = smallLabel(fmt::format("Open that level's page to play (you're on \"{}\").", m_pageLevelName), 0.5f);
+            warn->setColor(ccColor3B{255, 90, 90});
+            warn->setPosition(CCPoint(cx, size.height - 60.f));
+            m_body->addChild(warn);
+        }
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPoint(0, 0));
+        m_body->addChild(menu);
+
+        // players
+        float y = size.height - 80.f;
+        auto head = smallLabel(g_ses.isHost ? "Players (tap a role to change it):" : "Players:", 0.55f);
+        head->setPosition(CCPoint(cx, y));
+        m_body->addChild(head);
+        y -= 24.f;
+        for (size_t i = 0; i < g_ses.peers.size() && i < 6; i++) {
+            auto const& p = g_ses.peers[i];
+            std::string name = p.name;
+            if (p.id == g_ses.myId) name += " (you)";
+            if (p.id == (g_ses.isHost ? g_ses.myId : g_ses.hostId)) name += " - host";
+            auto nl = smallLabel(name, 0.6f);
+            nl->setAnchorPoint(CCPoint(0.f, 0.5f));
+            nl->setPosition(CCPoint(40.f, y));
+            m_body->addChild(nl);
+            char const* bg = p.role == coopnet::RoleMain ? "GJ_button_01.png" : p.role == coopnet::RoleMouse ? "GJ_button_02.png" : "GJ_button_04.png";
+            if (g_ses.isHost) {
+                auto b = CCMenuItemSpriteExtra::create(ButtonSprite::create(coopnet::roleName(p.role), 120, true, "goldFont.fnt", bg, 24.f, 0.5f),
+                                                       this, menu_selector(RoomPopup::onRole));
+                b->setTag((int)i);
+                b->setPosition(CCPoint(size.width - 100.f, y));
+                menu->addChild(b);
+            } else {
+                auto rl = smallLabel(coopnet::roleName(p.role), 0.5f, "goldFont.fnt");
+                rl->setPosition(CCPoint(size.width - 100.f, y));
+                m_body->addChild(rl);
+            }
+            y -= 26.f;
+        }
+
+        // mode
+        std::string modeText = fmt::format("Mode: {}", kModes[std::clamp(g_ses.mode, 0, kModeCount - 1)].name);
+        if (g_ses.isHost) {
+            auto mb = textButton(modeText.c_str(), this, menu_selector(RoomPopup::onMode), "GJ_button_04.png", 0.5f);
+            mb->setPosition(CCPoint(cx, 76.f));
+            menu->addChild(mb);
+        } else {
+            auto ml = smallLabel(modeText, 0.5f, "goldFont.fnt");
+            ml->setPosition(CCPoint(cx, 76.f));
+            m_body->addChild(ml);
+        }
+
+        // start / leave
+        auto leave = textButton("Leave", this, menu_selector(RoomPopup::onLeave), "GJ_button_06.png", 0.6f);
+        if (g_ses.isHost) {
+            auto start = textButton("Start", this, menu_selector(RoomPopup::onStart), "GJ_button_01.png", 0.7f);
+            start->setPosition(CCPoint(cx - 60.f, 34.f));
+            leave->setPosition(CCPoint(cx + 60.f, 34.f));
+            menu->addChild(start);
+        } else {
+            auto wait = smallLabel("Waiting for the host to start...", 0.5f);
+            wait->setPosition(CCPoint(cx - 60.f, 34.f));
+            m_body->addChild(wait);
+            leave->setPosition(CCPoint(cx + 110.f, 34.f));
+        }
+        menu->addChild(leave);
+        if (g_net && g_net->state() != coopnet::NetState::Connected) {
+            auto st = smallLabel(g_net->status(), 0.45f);
+            st->setColor(ccColor3B{255, 200, 90});
+            st->setPosition(CCPoint(cx, 56.f));
+            m_body->addChild(st);
+        }
+    }
+
+    void onRole(CCObject* s) {
+        int i = s->getTag();
+        if (i >= 0 && i < (int)g_ses.peers.size()) g_ses.cycleRole(g_ses.peers[i].id);
+        flushNet();
+        rebuild();
+    }
+    void onMode(CCObject*) {
+        g_ses.setMode((g_ses.mode + 1) % kModeCount);
+        Mod::get()->setSavedValue<int64_t>("last-mode", g_ses.mode);
+        flushNet();
+        rebuild();
+    }
+    void onStart(CCObject*) {
+        std::string why;
+        if (!g_ses.canStart(&why)) { FLAlertLayer::create("Can't start yet", why, "OK")->show(); return; }
+        if (g_ses.level != m_pageLevel) { FLAlertLayer::create("Can't start", "Open this room's level page first.", "OK")->show(); return; }
+        g_ses.startGame(netNow());
+        flushNet();
+    }
+    void onLeave(CCObject*) {
+        g_ses.leaveRoom();
+        flushNet();
+        Popup::onClose(nullptr);
+    }
+
+public:
+    static RoomPopup* create(int pageLevel, std::string pageLevelName) {
+        auto r = new RoomPopup();
+        if (r->initRoom(pageLevel, std::move(pageLevelName))) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+};
+
+// Room list: create a room for this level, join by code, or join one from the list.
+class OnlinePopup : public Popup {
+protected:
+    int m_level = 0;
+    std::string m_levelName;
+    CCNode* m_body = nullptr;
+    TextInput* m_code = nullptr;
+    std::string m_sig;
+    std::vector<std::string> m_rowCodes;
+
+    bool initOnline(int level, std::string levelName) {
+        if (!Popup::init(420.f, 290.f)) return false;
+        m_level = level;
+        m_levelName = std::move(levelName);
+        this->setTitle("Online Co-op");
+        auto size = m_mainLayer->getContentSize();
+        ensureNet();
+        g_ses.browse();
+        flushNet();
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPoint(0, 0));
+        m_mainLayer->addChild(menu);
+        auto create = textButton("Create Room", this, menu_selector(OnlinePopup::onCreate), "GJ_button_01.png", 0.6f);
+        create->setPosition(CCPoint(95.f, size.height - 62.f));
+        menu->addChild(create);
+        m_code = TextInput::create(100.f, "Code", "bigFont.fnt");
+        m_code->setMaxCharCount(5);
+        m_code->setFilter("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+        m_code->setPosition(CCPoint(size.width - 150.f, size.height - 62.f));
+        m_mainLayer->addChild(m_code);
+        auto join = textButton("Join", this, menu_selector(OnlinePopup::onJoinCode), "GJ_button_02.png", 0.6f);
+        join->setPosition(CCPoint(size.width - 60.f, size.height - 62.f));
+        menu->addChild(join);
+
+        m_body = CCNode::create();
+        m_mainLayer->addChild(m_body);
+        this->schedule(schedule_selector(OnlinePopup::onTick), 0.2f);
+        rebuild();
+        return true;
+    }
+
+    std::string signature() {
+        std::string sig = g_net ? g_net->status() : "";
+        for (auto const& [c, r] : g_ses.rooms) sig += fmt::format("|{},{},{},{},{}", c, r.level, r.players, r.started, r.mode);
+        return sig;
+    }
+
+    void onTick(float) {
+        if (g_ses.inRoom()) { // created or joined: show the room
+            int lvl = m_level;
+            std::string name = m_levelName;
+            Popup::onClose(nullptr);
+            if (auto r = RoomPopup::create(lvl, name)) r->show();
+            return;
+        }
+        if (signature() != m_sig) rebuild();
+    }
+
+    void rebuild() {
+        m_sig = signature();
+        m_body->removeAllChildren();
+        m_rowCodes.clear();
+        auto size = m_mainLayer->getContentSize();
+        float cx = size.width / 2.f;
+        bool connected = g_net && g_net->state() == coopnet::NetState::Connected;
+        auto st = smallLabel(connected ? fmt::format("Online. Rooms right now: {}", g_ses.rooms.size()) : (g_net ? g_net->status() : "Offline"), 0.5f);
+        st->setPosition(CCPoint(cx, size.height - 92.f));
+        if (!connected) st->setColor(ccColor3B{255, 200, 90});
+        m_body->addChild(st);
+
+        // this level's rooms first
+        std::vector<coopnet::RoomInfo> list;
+        for (auto const& [c, r] : g_ses.rooms) list.push_back(r);
+        std::stable_sort(list.begin(), list.end(), [&](auto const& a, auto const& b) { return (a.level == m_level) > (b.level == m_level); });
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPoint(0, 0));
+        m_body->addChild(menu);
+        float y = size.height - 118.f;
+        if (list.empty()) {
+            auto e = smallLabel("No rooms yet. Create one, or ask a friend for their code.", 0.55f);
+            e->setPosition(CCPoint(cx, y - 20.f));
+            m_body->addChild(e);
+        }
+        for (size_t i = 0; i < list.size() && i < 6; i++) {
+            auto const& r = list[i];
+            auto l = smallLabel(fmt::format("{}  -  {}'s room  -  {} player{}{}", r.levelName, r.hostName, r.players, r.players == 1 ? "" : "s",
+                                            r.started ? "  (playing)" : ""), 0.55f);
+            l->setAnchorPoint(CCPoint(0.f, 0.5f));
+            l->setPosition(CCPoint(22.f, y));
+            if (l->getScaledContentSize().width > 300.f) l->setScale(l->getScale() * 300.f / l->getScaledContentSize().width);
+            m_body->addChild(l);
+            if (r.level == m_level) {
+                auto b = textButton("Join", this, menu_selector(OnlinePopup::onJoinRow), "GJ_button_02.png", 0.45f);
+                b->setTag((int)m_rowCodes.size());
+                b->setPosition(CCPoint(size.width - 45.f, y));
+                menu->addChild(b);
+                m_rowCodes.push_back(r.code);
+            } else {
+                auto o = smallLabel(fmt::format("ID {}", r.level), 0.45f, "goldFont.fnt");
+                o->setPosition(CCPoint(size.width - 45.f, y));
+                m_body->addChild(o);
+            }
+            y -= 26.f;
+        }
+        auto tip = smallLabel("Everyone opens the same level, then joins the room.", 0.45f);
+        tip->setPosition(CCPoint(cx, 22.f));
+        tip->setOpacity(160);
+        m_body->addChild(tip);
+    }
+
+    void onCreate(CCObject*) {
+        int mode = (int)std::clamp<int64_t>(Mod::get()->getSavedValue<int64_t>("last-mode", 0), 0, kModeCount - 1);
+        g_ses.createRoom(m_level, m_levelName, mode, netNow());
+        flushNet();
+    }
+    void doJoin(std::string code) {
+        for (auto& ch : code) ch = (char)std::toupper((unsigned char)ch);
+        if (code.size() != 5) { FLAlertLayer::create("Join", "Room codes are 5 letters/numbers.", "OK")->show(); return; }
+        auto it = g_ses.rooms.find(code);
+        if (it != g_ses.rooms.end() && it->second.level != m_level) {
+            FLAlertLayer::create("Different level", fmt::format("That room plays \"{}\" (ID {}). Open that level first.", it->second.levelName, it->second.level), "OK")->show();
+            return;
+        }
+        g_ses.joinRoom(code, netNow());
+        flushNet();
+    }
+    void onJoinCode(CCObject*) { doJoin(m_code->getString()); }
+    void onJoinRow(CCObject* s) {
+        int i = s->getTag();
+        if (i >= 0 && i < (int)m_rowCodes.size()) doJoin(m_rowCodes[i]);
+    }
+
+public:
+    static OnlinePopup* create(int level, std::string levelName) {
+        auto r = new OnlinePopup();
+        if (r->initOnline(level, std::move(levelName))) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+    void onClose(CCObject* s) override {
+        if (!g_ses.inRoom()) { g_ses.stopBrowsing(); flushNet(); }
+        Popup::onClose(s);
+    }
+};
+
+// Local or Online?
+class ChoicePopup : public Popup {
+protected:
+    std::function<void()> m_local, m_online;
+    bool initChoice(std::function<void()> local, std::function<void()> online) {
+        if (!Popup::init(300.f, 170.f)) return false;
+        m_local = std::move(local);
+        m_online = std::move(online);
+        this->setTitle("Co-op");
+        auto size = m_mainLayer->getContentSize();
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPoint(0, 0));
+        auto l = textButton("Local", this, menu_selector(ChoicePopup::onLocal), "GJ_button_01.png", 0.8f);
+        l->setPosition(CCPoint(size.width / 2.f - 65.f, size.height / 2.f));
+        auto o = textButton("Online", this, menu_selector(ChoicePopup::onOnline), "GJ_button_02.png", 0.8f);
+        o->setPosition(CCPoint(size.width / 2.f + 65.f, size.height / 2.f));
+        menu->addChild(l);
+        menu->addChild(o);
+        m_mainLayer->addChild(menu);
+        auto a = smallLabel("Same computer", 0.5f);
+        a->setPosition(CCPoint(size.width / 2.f - 65.f, size.height / 2.f - 30.f));
+        auto b = smallLabel("Rooms with friends", 0.5f);
+        b->setPosition(CCPoint(size.width / 2.f + 65.f, size.height / 2.f - 30.f));
+        m_mainLayer->addChild(a);
+        m_mainLayer->addChild(b);
+        return true;
+    }
+    void onLocal(CCObject*) { auto f = m_local; Ref<ChoicePopup> self = this; Popup::onClose(nullptr); if (f) f(); }
+    void onOnline(CCObject*) { auto f = m_online; Ref<ChoicePopup> self = this; Popup::onClose(nullptr); if (f) f(); }
+
+public:
+    static ChoicePopup* create(std::function<void()> local, std::function<void()> online) {
+        auto r = new ChoicePopup();
+        if (r->initChoice(std::move(local), std::move(online))) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+};
+
 static CCMenuItemSpriteExtra* makeCoopButton(CCObject* target, SEL_MenuHandler sel) {
     auto spr = ButtonSprite::create("Co-op", "goldFont.fnt", "GJ_button_02.png", 0.75f);
     auto btn = CCMenuItemSpriteExtra::create(spr, target, sel);
@@ -727,16 +1392,30 @@ class $modify(CoopLevelInfo, LevelInfoLayer) {
     void onCoop(CCObject* sender) {
         Ref<CoopLevelInfo> self = this;
         Ref<CCObject> s = sender;
-        if (auto p = CoopPopup::create([self, s](int mode) {
-                g_nextMode = mode;
-                g_coopPress = true;
-                self->onPlay(s);
-                g_coopPress = false;
-            })) p->show();
+        int levelID = m_level ? m_level->m_levelID.value() : 0;
+        std::string levelName = m_level ? std::string(m_level->m_levelName) : "";
+        if (g_ses.inRoom()) { // already in a room: straight back to it
+            if (auto r = RoomPopup::create(levelID, levelName)) r->show();
+            return;
+        }
+        auto local = [self, s] {
+            if (auto p = CoopPopup::create([self, s](int mode) {
+                    g_nextMode = mode;
+                    g_nextOnline = false;
+                    g_coopPress = true;
+                    self->onPlay(s);
+                    g_coopPress = false;
+                })) p->show();
+        };
+        auto online = [levelID, levelName] {
+            if (levelID <= 0) { FLAlertLayer::create("Online Co-op", "Online needs an uploaded level so everyone has it.", "OK")->show(); return; }
+            if (auto p = OnlinePopup::create(levelID, levelName)) p->show();
+        };
+        if (auto c = ChoicePopup::create(local, online)) c->show();
     }
     void onPlay(CCObject* sender) {
         // a normal Play press never starts co-op, even after an earlier co-op press
-        if (!g_coopPress) g_nextMode = -1;
+        if (!g_coopPress) { g_nextMode = -1; g_nextOnline = false; }
         LevelInfoLayer::onPlay(sender);
     }
 };
