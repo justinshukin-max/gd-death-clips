@@ -14,25 +14,43 @@
 #include <cmath>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace geode::prelude;
 
 template <class T> static T setting(char const* k) { return Mod::get()->getSettingValue<T>(k); }
 
-enum CoopMode { Classic = 0, SpikesOnly = 1, Tether = 2, Chase = 3, ModeCount = 4 };
+// ---------- modes ----------
 
-static char const* modeName(int m) {
-    switch (m) {
-        case Classic: return "Classic";
-        case SpikesOnly: return "Spikes Only";
-        case Tether: return "Tether";
-        case Chase: return "Chase";
-    }
-    return "?";
-}
+struct ModeDef {
+    char const* name;
+    char const* desc;
+    bool blocks;      // blocks, slopes and breakable blocks kill (spikes, saws and monsters always do)
+    bool tether;      // must stay close to player 1
+    bool chase;       // must stay ahead of player 1
+    bool keepAway;    // must stay away from player 1
+    bool flashlight;  // player 1 only sees around the mouse
+    bool mirror;      // mouse controls are flipped
+    bool slippery;    // the dot slides after the mouse
+    bool keepMoving;  // standing still kills
+};
 
-static int g_nextMode = -1;      // set by the Co-op button, read once by PlayLayer::init
+static ModeDef const kModes[] = {
+    {"Classic", "Spikes, saws, monsters, blocks and slopes\nall kill both players.", true, false, false, false, false, false, false, false},
+    {"Spikes Only", "Only spikes, saws and monsters kill.\nBlocks and slopes are safe.", false, false, false, false, false, false, false, false},
+    {"Tether", "Classic, and the mouse has to stay close\nto player 1 (inside the ring).", true, true, false, false, false, false, false, false},
+    {"Chase", "Spikes Only, and the mouse has to stay\nahead of player 1.", false, false, true, false, false, false, false, false},
+    {"Keep Away", "Classic, and the mouse can't get close\nto player 1 (outside the red ring).", true, false, false, true, false, false, false, false},
+    {"Flashlight", "Classic, but the screen is dark except\naround the mouse. Light the way!", true, false, false, false, true, false, false, false},
+    {"Mirror", "Classic, but the mouse is flipped:\nmove right to go left, up to go down.", true, false, false, false, false, true, false, false},
+    {"Slippery", "Classic, but the dot slides after the\nmouse like it's on ice.", true, false, false, false, false, false, true, false},
+    {"Keep Moving", "Classic, and the mouse dies if it stays\nstill too long (the dot turns orange).", true, false, false, false, false, false, false, true},
+    {"Hardcore", "Classic + Tether + Keep Moving\nall at once.", true, true, false, false, false, false, false, true},
+};
+static constexpr int kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+
+static int g_nextMode = -1;       // set by the Co-op button, read once by PlayLayer::init
 static bool g_coopActive = false; // the current PlayLayer is a co-op run
 static bool g_coopPress = false;  // inside the Co-op button's own onPlay call
 
@@ -46,7 +64,7 @@ static bool satOverlap(CCPoint const* a, int na, CCPoint const* b, int nb) {
         int n = counts[p];
         for (int i = 0; i < n; i++) {
             CCPoint e = poly[(i + 1) % n] - poly[i];
-            CCPoint axis{-e.y, e.x};
+            CCPoint axis(-e.y, e.x);
             if (axis.x == 0.f && axis.y == 0.f) continue;
             float minA = 1e30f, maxA = -1e30f, minB = 1e30f, maxB = -1e30f;
             for (int k = 0; k < na; k++) { float d = a[k].x * axis.x + a[k].y * axis.y; minA = std::min(minA, d); maxA = std::max(maxA, d); }
@@ -62,65 +80,57 @@ static bool isRightAngle(float deg) {
     return r < 0.01f || r > 89.99f;
 }
 
-// Which object types count as obstacles in each mode
-static bool isObstacleType(GameObjectType t, int mode) {
-    switch (t) {
-        case GameObjectType::Hazard:
-        case GameObjectType::AnimatedHazard:
-            return true;
-        case GameObjectType::Solid:
-        case GameObjectType::Slope:
-        case GameObjectType::Breakable:
-            return mode == Classic || mode == Tether;
-        default:
-            return false;
-    }
+static bool isHazardType(GameObjectType t) {
+    return t == GameObjectType::Hazard || t == GameObjectType::AnimatedHazard;
+}
+static bool isBlockType(GameObjectType t) {
+    return t == GameObjectType::Solid || t == GameObjectType::Slope || t == GameObjectType::Breakable;
 }
 
-// Is the object currently able to hurt (not toggled off, not broken, not passable)?
+// Can this object hurt right now? Same things the player ignores are ignored:
+// toggled-off groups, broken/disabled objects, "No Touch" and "Passable".
 static bool isLive(GameObject* o) {
     if (!o) return false;
     if (o->m_isDisabled || o->m_isGroupDisabled) return false;
-    if (o->m_isNoTouch) return false;
-    if (o->m_objectType == GameObjectType::Solid && o->m_isPassable) return false;
+    if (o->m_isNoTouch || o->m_isPassable) return false;
     return true;
 }
 
-// Does the dot (axis-aligned square around p with half-size h) touch the object?
-static bool dotHits(GameObject* o, CCPoint p, float h) {
+// Does a square (center p, half-size h) touch the object's hitbox?
+static bool squareHits(GameObject* o, CCPoint p, float h) {
+    if (h <= 0.f) return false;
     CCRect const& r = o->getObjectRect();
     if (r.size.width <= 0.f && r.size.height <= 0.f && o->m_objectRadius <= 0.f) return false;
 
-    CCPoint dot[4] = {{p.x - h, p.y - h}, {p.x + h, p.y - h}, {p.x + h, p.y + h}, {p.x - h, p.y + h}};
+    CCPoint sq[4] = {CCPoint(p.x - h, p.y - h), CCPoint(p.x + h, p.y - h), CCPoint(p.x + h, p.y + h), CCPoint(p.x - h, p.y + h)};
     float rot = o->getObjectRotation();
     auto type = o->m_objectType;
 
-    // Saws and other round hazards
-    if (o->m_objectRadius > 0.f && type != GameObjectType::Solid && type != GameObjectType::Slope) {
+    // saws and other round hazards
+    if (o->m_objectRadius > 0.f && !isBlockType(type)) {
         float rad = std::min(r.size.width, r.size.height) / 2.f;
         if (rad <= 0.f) rad = o->m_objectRadius * std::max(std::fabs(o->m_scaleX), std::fabs(o->m_scaleY));
-        CCPoint c{r.getMidX(), r.getMidY()};
+        CCPoint c(r.getMidX(), r.getMidY());
         float cx = std::clamp(c.x, p.x - h, p.x + h);
         float cy = std::clamp(c.y, p.y - h, p.y + h);
         float dx = c.x - cx, dy = c.y - cy;
         return dx * dx + dy * dy <= rad * rad;
     }
 
-    // Rotated at an odd angle: use the game's own rotated hitbox
-    if (!isRightAngle(rot)) {
+    // rotated at an odd angle: the game's own rotated hitbox
+    if (!isRightAngle(rot) && type != GameObjectType::Slope) {
         if (auto obb = o->getOrientedBox()) {
             CCPoint box[4] = {obb->m_corners[0], obb->m_corners[1], obb->m_corners[2], obb->m_corners[3]};
-            return satOverlap(dot, 4, box, 4);
+            return satOverlap(sq, 4, box, 4);
         }
     }
 
-    // quick box test first
     if (p.x + h < r.getMinX() || p.x - h > r.getMaxX() || p.y + h < r.getMinY() || p.y - h > r.getMaxY())
         return false;
 
     if (type == GameObjectType::Slope) {
-        // A slope fills half its box. Unflipped and unrotated, the solid
-        // corner is the bottom-right one; apply the object's flips and rotation.
+        // A slope fills half its box. Unflipped and unrotated, the solid corner
+        // is the bottom-right one; apply the object's flips and rotation.
         float sx = 1.f, sy = -1.f;
         if (o->m_isFlipX) sx = -sx;
         if (o->m_isFlipY) sy = -sy;
@@ -134,12 +144,11 @@ static bool dotHits(GameObject* o, CCPoint p, float h) {
         int corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (auto& k : corners) {
             if (k[0] == -cx && k[1] == -cy) continue; // the empty corner
-            tri[n++] = CCPoint(mx + k[0] * hw, my + k[1] * hh);
+            if (n < 3) tri[n++] = CCPoint(mx + k[0] * hw, my + k[1] * hh);
         }
-        return satOverlap(dot, 4, tri, 3);
+        return satOverlap(sq, 4, tri, 3);
     }
-
-    return true; // boxes overlap
+    return true;
 }
 
 // ---------- the co-op run ----------
@@ -148,53 +157,88 @@ class $modify(CoopPlayLayer, PlayLayer) {
     struct Fields {
         int mode = -1;
         CCDrawNode* dot = nullptr;
-        CCDrawNode* ring = nullptr;
+        CCDrawNode* ring = nullptr;      // tether / keep-away ring around player 1
+        CCClippingNode* dark = nullptr;  // flashlight
+        CCDrawNode* light = nullptr;
         CCLabelBMFont* label = nullptr;
+
         std::vector<GameObject*> obstacles;
+        std::vector<float> lastMid;      // where each obstacle was at the last pass
         unsigned int lastCount = 0xFFFFFFFF;
         std::unordered_map<int, std::vector<GameObject*>> buckets;
         float bucketTimer = 0.f;
+        float fullTimer = 0.f;
+        std::unordered_set<GameObject*> passable; // the player went through these, so the mouse can too
+
         float grace = 0.f;
         bool warpPending = true;
+        bool resumeWarp = false;
         bool dotDead = false;
+        CCPoint dotScreen = CCPoint(0, 0);
+        CCPoint lastPlayerPos = CCPoint(0, 0);
+        bool havePlayerPos = false;
+        CCPoint stillAnchor = CCPoint(0, 0);
+        float stillTime = 0.f;
+        int lastPortalSig = -1;
+
         float drawnSize = -1.f;
-        bool drawnDead = false;
-        bool drawnSafe = false;
+        int drawnState = -1;
     };
 
     static constexpr float kBucket = 150.f;
 
+    ModeDef const& def() { return kModes[std::clamp(m_fields->mode, 0, kModeCount - 1)]; }
+    float graceTime() { return (float)setting<int64_t>("grace-ms") / 1000.f; }
+
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         int mode = g_nextMode;
         g_nextMode = -1;
-        g_coopActive = mode >= 0;
+        g_coopActive = mode >= 0 && mode < kModeCount;
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
-        if (mode < 0) return true;
+        if (!g_coopActive) return true;
 
         auto f = m_fields.self();
         f->mode = mode;
+        auto const& d = def();
+        auto win = CCDirector::get()->getWinSize();
 
         f->dot = CCDrawNode::create();
         f->dot->setID("coop-dot"_spr);
         m_objectLayer->addChild(f->dot, 9999);
 
-        if (mode == Tether) {
+        if (d.tether || d.keepAway) {
             f->ring = CCDrawNode::create();
-            f->ring->setID("coop-tether"_spr);
+            f->ring->setID("coop-ring"_spr);
             m_objectLayer->addChild(f->ring, 9998);
-            float rad = (float)setting<int64_t>("tether-blocks") * 30.f;
-            f->ring->drawCircle({0, 0}, rad, {0.f, 0.f, 0.f, 0.f}, 1.5f, {0.35f, 0.75f, 1.f, 0.45f}, 64);
+            if (d.tether) {
+                float rad = (float)setting<int64_t>("tether-blocks") * 30.f;
+                f->ring->drawCircle(CCPoint(0, 0), rad, ccColor4F{0.f, 0.f, 0.f, 0.f}, 1.5f, ccColor4F{0.35f, 0.75f, 1.f, 0.5f}, 64);
+            }
+            if (d.keepAway) {
+                float rad = (float)setting<int64_t>("keep-away-blocks") * 30.f;
+                f->ring->drawCircle(CCPoint(0, 0), rad, ccColor4F{1.f, 0.2f, 0.2f, 0.08f}, 1.5f, ccColor4F{1.f, 0.3f, 0.3f, 0.6f}, 48);
+            }
         }
 
-        auto win = CCDirector::get()->getWinSize();
-        f->label = CCLabelBMFont::create(fmt::format("Co-op: {}", modeName(mode)).c_str(), "goldFont.fnt");
+        if (d.flashlight) {
+            f->light = CCDrawNode::create();
+            float rad = (float)setting<int64_t>("light-radius");
+            f->light->drawDot(CCPoint(0, 0), rad, ccColor4F{1.f, 1.f, 1.f, 1.f});
+            f->dark = CCClippingNode::create(f->light);
+            f->dark->setInverted(true);
+            f->dark->setID("coop-flashlight"_spr);
+            f->dark->addChild(CCLayerColor::create(ccColor4B{0, 0, 0, 250}, win.width, win.height));
+            this->addChild(f->dark, 900);
+        }
+
+        f->label = CCLabelBMFont::create(fmt::format("Co-op: {}", d.name).c_str(), "goldFont.fnt");
         f->label->setScale(0.45f);
         f->label->setOpacity(170);
-        f->label->setPosition({win.width / 2.f, win.height - 12.f});
+        f->label->setPosition(CCPoint(win.width / 2.f, win.height - 12.f));
         f->label->setID("coop-label"_spr);
         this->addChild(f->label, 1000);
 
-        f->grace = (float)setting<int64_t>("grace-ms") / 1000.f;
+        f->grace = graceTime();
         f->warpPending = true;
         return true;
     }
@@ -203,10 +247,23 @@ class $modify(CoopPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         auto f = m_fields.self();
         if (f->mode < 0) return;
-        f->grace = (float)setting<int64_t>("grace-ms") / 1000.f;
+        f->grace = graceTime();
         f->warpPending = true;
         f->dotDead = false;
         f->bucketTimer = 0.f;
+        f->havePlayerPos = false;
+        f->stillTime = 0.f;
+        f->lastPortalSig = -1;
+    }
+
+    // After unpausing, put the mouse back where the dot was and give a moment to grab it
+    void resume() {
+        PlayLayer::resume();
+        auto f = m_fields.self();
+        if (f->mode < 0) return;
+        f->resumeWarp = true;
+        f->grace = std::max(f->grace, 0.4f);
+        f->stillTime = 0.f;
     }
 
     void onQuit() {
@@ -214,41 +271,68 @@ class $modify(CoopPlayLayer, PlayLayer) {
         PlayLayer::onQuit();
     }
 
-    CCPoint playerPosInObjectLayer() {
-        auto p = m_player1;
-        if (!p || !p->getParent()) return {0, 0};
-        return m_objectLayer->convertToNodeSpace(p->getParent()->convertToWorldSpace(p->getPosition()));
+    CCPoint toObjectLayer(CCNode* n) {
+        if (!n || !n->getParent()) return CCPoint(0, 0);
+        return m_objectLayer->convertToNodeSpace(n->getParent()->convertToWorldSpace(n->getPosition()));
+    }
+    CCPoint toScreen(CCNode* n) {
+        if (!n || !n->getParent()) return CCPoint(0, 0);
+        return n->getParent()->convertToWorldSpace(n->getPosition());
+    }
+    // mouse position <-> dot position on screen (Mirror flips it)
+    CCPoint flipIfMirror(CCPoint p) {
+        if (!def().mirror) return p;
+        auto win = CCDirector::get()->getWinSize();
+        return CCPoint(win.width - p.x, win.height - p.y);
     }
 
-    void refreshObstacles() {
+    void refreshObstacles(float centerX) {
         auto f = m_fields.self();
         if (!m_objects) return;
         unsigned int count = m_objects->count();
         if (count != f->lastCount) {
             f->lastCount = count;
             f->obstacles.clear();
+            f->lastMid.clear();
             for (unsigned int i = 0; i < count; i++) {
                 auto o = static_cast<GameObject*>(m_objects->objectAtIndex(i));
-                if (o && isObstacleType(o->m_objectType, f->mode)) f->obstacles.push_back(o);
+                if (!o) continue;
+                auto t = o->m_objectType;
+                // blocks are kept even in Spikes Only so the pass-through learning sees them
+                if (isHazardType(t) || isBlockType(t)) {
+                    f->obstacles.push_back(o);
+                    f->lastMid.push_back(o->getObjectRect().getMidX());
+                }
             }
             f->bucketTimer = 0.f;
+            f->fullTimer = 0.f;
         }
-        // rebucket often so moving objects (move triggers) are found where they are now
+        // re-sort often so moving objects (move triggers) are found where they are now.
+        // Near the action every 0.06s, the whole level every second.
         if (f->bucketTimer > 0.f) return;
         f->bucketTimer = 0.06f;
+        bool full = f->fullTimer <= 0.f;
+        if (full) f->fullTimer = 1.f;
         f->buckets.clear();
-        for (auto o : f->obstacles) {
+        for (size_t i = 0; i < f->obstacles.size(); i++) {
+            auto o = f->obstacles[i];
+            if (!full && std::fabs(f->lastMid[i] - centerX) > 2500.f) continue;
             if (!isLive(o)) continue;
             CCRect const& r = o->getObjectRect();
             float minX = r.getMinX(), maxX = r.getMaxX();
-            if (!isRightAngle(o->getObjectRotation())) { float mid = r.getMidX(), w = std::max(r.size.width, r.size.height); minX = mid - w; maxX = mid + w; }
+            f->lastMid[i] = r.getMidX();
+            if (!isRightAngle(o->getObjectRotation())) {
+                float w = std::max(r.size.width, r.size.height);
+                minX = r.getMidX() - w; maxX = r.getMidX() + w;
+            }
+            if (!full && std::fabs(r.getMidX() - centerX) > 2500.f) continue;
             int b0 = (int)std::floor(minX / kBucket), b1 = (int)std::floor(maxX / kBucket);
             if (b1 - b0 > 60) b1 = b0 + 60;
             for (int b = b0; b <= b1; b++) f->buckets[b].push_back(o);
         }
     }
 
-    GameObject* findHit(CCPoint p, float h) {
+    template <class F> void forNearby(CCPoint p, float h, F&& fn) {
         auto f = m_fields.self();
         int b0 = (int)std::floor((p.x - h) / kBucket) - 2, b1 = (int)std::floor((p.x + h) / kBucket) + 2;
         for (int b = b0; b <= b1; b++) {
@@ -256,75 +340,179 @@ class $modify(CoopPlayLayer, PlayLayer) {
             if (it == f->buckets.end()) continue;
             for (auto o : it->second) {
                 if (!isLive(o)) continue;
-                if (dotHits(o, p, h)) return o;
+                if (fn(o)) return;
             }
         }
-        return nullptr;
     }
 
-    void redrawDot(float size, bool dead, bool safe) {
+    // If a player is inside something and still alive, the game let them through
+    // (fake blocks, walls only one player collides with...), so the mouse goes through it too.
+    void learnPassable(PlayerObject* p) {
+        if (!p || p->m_isDead || !p->isVisible()) return;
+        auto f = m_fields.self();
+        CCRect const& pr = p->getObjectRect();
+        if (pr.size.width <= 0.f) return;
+        CCPoint c(pr.getMidX(), pr.getMidY());
+        float half = std::min(pr.size.width, pr.size.height) / 2.f;
+        forNearby(c, half, [&](GameObject* o) {
+            if (f->passable.count(o)) return false;
+            // blocks: well inside (standing on or sliding along a block isn't "through")
+            // hazards: overlapping at all without dying
+            float h = isBlockType(o->m_objectType) ? half - 7.f : half - 2.f;
+            if (squareHits(o, c, h)) f->passable.insert(o);
+            return false;
+        });
+    }
+
+    GameObject* findHit(CCPoint p, float h) {
+        auto f = m_fields.self();
+        bool blocks = def().blocks;
+        GameObject* hit = nullptr;
+        forNearby(p, h, [&](GameObject* o) {
+            if (!blocks && isBlockType(o->m_objectType)) return false;
+            if (f->passable.count(o)) return false;
+            if (squareHits(o, p, h)) { hit = o; return true; }
+            return false;
+        });
+        return hit;
+    }
+
+    // state: 0 normal, 1 safe, 2 dead, 3-5 keep-moving warnings
+    void redrawDot(float size, int state) {
         auto f = m_fields.self();
         f->dot->clear();
         float h = size / 2.f;
-        ccColor4F fill = dead ? ccColor4F{1.f, 0.2f, 0.2f, 0.9f} : ccColor4F{0.2f, 0.6f, 1.f, safe ? 0.45f : 0.9f};
-        ccColor4F edge = {1.f, 1.f, 1.f, safe ? 0.5f : 1.f};
-        f->dot->drawCircle({0, 0}, std::max(h, 4.f), fill, 1.5f, edge, 24);
+        ccColor4F fill{0.2f, 0.6f, 1.f, 0.9f};
+        ccColor4F edge{1.f, 1.f, 1.f, 1.f};
+        if (state == 1) { fill.a = 0.4f; edge.a = 0.5f; }
+        if (state == 2) fill = ccColor4F{1.f, 0.2f, 0.2f, 0.9f};
+        if (state >= 3) { float t = (state - 2) / 3.f; fill = ccColor4F{0.2f + 0.8f * t, 0.6f - 0.1f * t, 1.f - 0.9f * t, 0.9f}; }
+        f->dot->drawCircle(CCPoint(0, 0), std::max(h, 4.f), fill, 1.5f, edge, 24);
         if (setting<bool>("show-hitbox")) {
-            CCPoint sq[4] = {{-h, -h}, {h, -h}, {h, h}, {-h, h}};
-            f->dot->drawPolygon(sq, 4, {0, 0, 0, 0}, 0.75f, {0.f, 1.f, 0.4f, 0.9f});
+            CCPoint sq[4] = {CCPoint(-h, -h), CCPoint(h, -h), CCPoint(h, h), CCPoint(-h, h)};
+            f->dot->drawPolygon(sq, 4, ccColor4F{0.f, 0.f, 0.f, 0.f}, 0.75f, ccColor4F{0.f, 1.f, 0.4f, 0.9f});
         }
+    }
+
+    void killBoth(GameObject* hit, float size) {
+        auto f = m_fields.self();
+        f->dotDead = true;
+        redrawDot(size, 2);
+        f->drawnState = 2;
+        this->destroyPlayer(m_player1, hit);
     }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         auto f = m_fields.self();
-        if (f->mode < 0 || !f->dot || !m_player1) return;
+        if (f->mode < 0 || !f->dot || !m_player1 || !m_player1->getParent()) return;
+        auto const& d = def();
+        auto win = CCDirector::get()->getWinSize();
 
         f->bucketTimer -= dt;
+        f->fullTimer -= dt;
         if (f->grace > 0.f) f->grace -= dt;
 
-        CCPoint playerPos = playerPosInObjectLayer();
-        CCPoint dotPos;
-        if (f->warpPending) {
-            // put the mouse right on player 1
-            auto world = m_player1->getParent()->convertToWorldSpace(m_player1->getPosition());
-            geode::cocos::setMousePos(world);
-            dotPos = playerPos;
-            f->warpPending = false;
-        } else {
-            dotPos = m_objectLayer->convertToNodeSpace(geode::cocos::getMousePos());
+        CCPoint playerScreen = toScreen(m_player1);
+        CCPoint playerPos = toObjectLayer(m_player1);
+
+        // teleport portals / spider teleports move the player far in one frame
+        if (f->havePlayerPos && !f->warpPending && ccpDistance(playerPos, f->lastPlayerPos) > 90.f) {
+            if (d.tether) f->warpPending = true;
+            f->grace = std::max(f->grace, 0.4f);
         }
+        f->lastPlayerPos = playerPos;
+        f->havePlayerPos = true;
+
+        // portals (gamemode, gravity, mirror, size, dual, speed) can flip or jump the screen,
+        // so the mouse gets a moment to follow instead of dying from the transition
+        {
+            auto p = m_player1;
+            int sig = (p->m_isShip << 0) | (p->m_isBird << 1) | (p->m_isBall << 2) | (p->m_isDart << 3) |
+                      (p->m_isRobot << 4) | (p->m_isSpider << 5) | (p->m_isSwing << 6) | (p->m_isUpsideDown << 7) |
+                      (p->m_isGoingLeft << 8) | (p->m_isSideways << 9) | ((int)m_gameState.m_isDualMode << 10) |
+                      ((p->m_vehicleSize < 0.9f) << 11) | (((int)std::round(p->m_playerSpeed * 10.f) & 63) << 12);
+            if (f->lastPortalSig != -1 && sig != f->lastPortalSig) {
+                f->grace = std::max(f->grace, (float)setting<int64_t>("portal-ms") / 1000.f);
+                f->stillTime = 0.f;
+            }
+            f->lastPortalSig = sig;
+        }
+
+        if (f->warpPending) {
+            // the dot starts right on player 1
+            f->dotScreen = playerScreen;
+            geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+            f->warpPending = false;
+            f->resumeWarp = false;
+            f->stillAnchor = f->dotScreen;
+            f->stillTime = 0.f;
+        } else if (f->resumeWarp) {
+            geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+            f->resumeWarp = false;
+        } else {
+            CCPoint m = geode::cocos::getMousePos();
+            m.x = std::clamp(m.x, 0.f, win.width);   // the dot can't leave the screen
+            m.y = std::clamp(m.y, 0.f, win.height);
+            CCPoint target = flipIfMirror(m);
+            if (d.slippery) {
+                float k = 1.f - std::exp(-dt * 5.f);
+                f->dotScreen = f->dotScreen + (target - f->dotScreen) * k;
+            } else {
+                f->dotScreen = target;
+            }
+        }
+
+        CCPoint dotPos = m_objectLayer->convertToNodeSpace(f->dotScreen);
         f->dot->setPosition(dotPos);
         if (f->ring) f->ring->setPosition(playerPos);
+        if (f->light) f->light->setPosition(this->convertToNodeSpace(f->dotScreen));
+
+        bool alive = !m_player1->m_isDead && !m_hasCompletedLevel && !f->dotDead;
+        bool safe = f->grace > 0.f;
+
+        float stillLimit = (float)setting<int64_t>("still-ms") / 1000.f;
+        if (d.keepMoving && alive) {
+            if (ccpDistance(f->dotScreen, f->stillAnchor) > 18.f || safe) {
+                f->stillAnchor = f->dotScreen;
+                f->stillTime = 0.f;
+            } else {
+                f->stillTime += dt;
+            }
+        }
 
         float size = (float)setting<int64_t>("dot-size");
-        bool safe = f->grace > 0.f;
-        if (size != f->drawnSize || f->dotDead != f->drawnDead || safe != f->drawnSafe) {
-            redrawDot(size, f->dotDead, safe);
+        int state = f->dotDead ? 2 : safe ? 1 : 0;
+        if (state == 0 && d.keepMoving && f->stillTime > stillLimit * 0.4f)
+            state = 3 + std::min(2, (int)((f->stillTime / stillLimit - 0.4f) / 0.2f));
+        if (size != f->drawnSize || state != f->drawnState) {
+            redrawDot(size, state);
             f->drawnSize = size;
-            f->drawnDead = f->dotDead;
-            f->drawnSafe = safe;
+            f->drawnState = state;
         }
 
-        if (m_player1->m_isDead || m_hasCompletedLevel || f->dotDead) return;
-        refreshObstacles();
+        if (!alive) return;
+        refreshObstacles(dotPos.x);
+        learnPassable(m_player1);
+        if (m_gameState.m_isDualMode) learnPassable(m_player2);
         if (safe) return;
 
-        GameObject* hit = findHit(dotPos, size / 2.f);
-        bool kill = hit != nullptr;
-        if (!kill && f->mode == Tether) {
+        if (auto hit = findHit(dotPos, size / 2.f)) return killBoth(hit, size);
+
+        if (d.tether) {
             float rad = (float)setting<int64_t>("tether-blocks") * 30.f;
-            kill = ccpDistance(dotPos, playerPos) > rad;
+            if (ccpDistance(dotPos, playerPos) > rad) return killBoth(nullptr, size);
         }
-        if (!kill && f->mode == Chase) {
-            kill = dotPos.x < playerPos.x;
+        if (d.keepAway) {
+            float rad = (float)setting<int64_t>("keep-away-blocks") * 30.f;
+            if (ccpDistance(dotPos, playerPos) < rad) return killBoth(nullptr, size);
         }
-        if (kill) {
-            f->dotDead = true;
-            redrawDot(size, true, false);
-            f->drawnDead = true;
-            this->destroyPlayer(m_player1, hit);
+        if (d.chase && !m_player1->m_isSideways) {
+            // "ahead" follows the direction player 1 is going (mirror portals, platformer facing)
+            bool left = m_player1->m_isGoingLeft;
+            if (left ? dotPos.x > playerPos.x : dotPos.x < playerPos.x) return killBoth(nullptr, size);
         }
+        if (d.keepMoving && f->stillTime > stillLimit) return killBoth(nullptr, size);
     }
 };
 
@@ -341,45 +529,64 @@ class $modify(CoopUILayer, UILayer) {
 class CoopPopup : public Popup {
 protected:
     std::function<void(int)> m_onPick;
+    int m_selected = 0;
+    std::vector<ButtonSprite*> m_sprites;
+    CCLabelBMFont* m_desc = nullptr;
 
     bool initCoop(std::function<void(int)> onPick) {
-        if (!Popup::init(380.f, 250.f)) return false;
+        if (!Popup::init(400.f, 300.f)) return false;
         m_onPick = std::move(onPick);
         this->setTitle("Co-op Play");
         auto size = m_mainLayer->getContentSize();
 
         auto hint = CCLabelBMFont::create("Player 1: keyboard.  Player 2: mouse.", "chatFont.fnt");
         hint->setScale(0.6f);
-        hint->setPosition({size.width / 2.f, size.height - 48.f});
+        hint->setPosition(CCPoint(size.width / 2.f, size.height - 44.f));
         m_mainLayer->addChild(hint);
 
-        char const* desc[ModeCount] = {
-            "Spikes, saws, monsters, blocks\nand slopes all kill both players.",
-            "Only spikes, saws and monsters\nkill. Blocks are safe.",
-            "Classic, and the mouse has to\nstay close to player 1.",
-            "Spikes Only, and the mouse has\nto stay ahead of player 1.",
-        };
+        m_selected = (int)std::clamp<int64_t>(Mod::get()->getSavedValue<int64_t>("last-mode", 0), 0, kModeCount - 1);
+
         auto menu = CCMenu::create();
-        menu->setPosition({0, 0});
-        for (int m = 0; m < ModeCount; m++) {
-            float y = size.height - 85.f - m * 40.f;
-            auto spr = ButtonSprite::create(modeName(m), 110, true, "goldFont.fnt", m == Classic ? "GJ_button_01.png" : "GJ_button_02.png", 30.f, 0.6f);
-            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(CoopPopup::onMode));
+        menu->setPosition(CCPoint(0, 0));
+        int rows = (kModeCount + 1) / 2;
+        for (int m = 0; m < kModeCount; m++) {
+            int col = m / rows, row = m % rows;
+            float x = size.width / 2.f + (col == 0 ? -82.f : 82.f);
+            float y = size.height - 72.f - row * 30.f;
+            auto spr = ButtonSprite::create(kModes[m].name, 130, true, "goldFont.fnt", m == m_selected ? "GJ_button_01.png" : "GJ_button_04.png", 26.f, 0.55f);
+            m_sprites.push_back(spr);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(CoopPopup::onSelect));
             btn->setTag(m);
-            btn->setPosition({85.f, y});
+            btn->setPosition(CCPoint(x, y));
             menu->addChild(btn);
-            auto lbl = CCLabelBMFont::create(desc[m], "chatFont.fnt");
-            lbl->setScale(0.55f);
-            lbl->setAnchorPoint({0.f, 0.5f});
-            lbl->setPosition({155.f, y});
-            m_mainLayer->addChild(lbl);
         }
+
+        m_desc = CCLabelBMFont::create(kModes[m_selected].desc, "chatFont.fnt");
+        m_desc->setScale(0.62f);
+        m_desc->setAlignment(kCCTextAlignmentCenter);
+        m_desc->setPosition(CCPoint(size.width / 2.f, 66.f));
+        m_mainLayer->addChild(m_desc);
+
+        auto play = CCMenuItemSpriteExtra::create(ButtonSprite::create("Play", "goldFont.fnt", "GJ_button_02.png", 0.8f), this, menu_selector(CoopPopup::onStart));
+        play->setPosition(CCPoint(size.width / 2.f, 26.f));
+        menu->addChild(play);
         m_mainLayer->addChild(menu);
         return true;
     }
 
-    void onMode(CCObject* sender) {
-        int mode = sender->getTag();
+    void onSelect(CCObject* sender) {
+        int m = sender->getTag();
+        if (m < 0 || m >= kModeCount) return;
+        if (m == m_selected) return onStart(sender); // tapping the chosen mode again starts it
+        m_selected = m;
+        for (int i = 0; i < (int)m_sprites.size(); i++)
+            m_sprites[i]->updateBGImage(i == m ? "GJ_button_01.png" : "GJ_button_04.png");
+        m_desc->setString(kModes[m].desc);
+    }
+
+    void onStart(CCObject*) {
+        Mod::get()->setSavedValue<int64_t>("last-mode", m_selected);
+        int mode = m_selected;
         auto cb = m_onPick;
         Ref<CoopPopup> self = this;
         Popup::onClose(nullptr);
@@ -406,10 +613,10 @@ class $modify(CoopLevelInfo, LevelInfoLayer) {
     bool init(GJGameLevel* level, bool challenge) {
         if (!LevelInfoLayer::init(level, challenge)) return false;
         auto win = CCDirector::get()->getWinSize();
-        CCPoint pos{win.width / 2.f + 95.f, win.height / 2.f + 51.f};
+        CCPoint pos(win.width / 2.f + 95.f, win.height / 2.f + 51.f);
         if (m_playBtnMenu && m_playBtnMenu->getChildrenCount() > 0) {
             if (auto play = static_cast<CCNode*>(m_playBtnMenu->getChildren()->objectAtIndex(0)))
-                pos = m_playBtnMenu->convertToWorldSpace(play->getPosition()) + CCPoint{95.f, 0.f};
+                pos = m_playBtnMenu->convertToWorldSpace(play->getPosition()) + CCPoint(95.f, 0.f);
         }
         auto menu = CCMenu::create();
         menu->setID("coop-menu"_spr);
@@ -442,13 +649,9 @@ class $modify(CoopEditLevel, EditLevelLayer) {
         auto menu = CCMenu::create();
         menu->setID("coop-menu"_spr);
         menu->addChild(makeCoopButton(this, menu_selector(CoopEditLevel::onCoop)));
-        menu->setPosition({62.f, win.height / 2.f - 62.f});
+        menu->setPosition(CCPoint(62.f, win.height / 2.f - 62.f));
         this->addChild(menu, 50);
         return true;
-    }
-    void onPlay(CCObject* sender) {
-        if (!g_coopPress) g_nextMode = -1;
-        EditLevelLayer::onPlay(sender);
     }
     void onCoop(CCObject* sender) {
         Ref<CoopEditLevel> self = this;
@@ -459,5 +662,9 @@ class $modify(CoopEditLevel, EditLevelLayer) {
                 self->onPlay(s);
                 g_coopPress = false;
             })) p->show();
+    }
+    void onPlay(CCObject* sender) {
+        if (!g_coopPress) g_nextMode = -1;
+        EditLevelLayer::onPlay(sender);
     }
 };

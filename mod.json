@@ -5,7 +5,7 @@
 	},
 	"id": "jim.mouse-coop",
 	"name": "Mouse Co-op",
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"developer": "Jim",
 	"description": "A second player plays with the mouse. If the mouse touches any obstacle, both players die.",
 	"settings": {
@@ -13,19 +13,25 @@
 			"type": "int",
 			"name": "Mouse Hitbox Size",
 			"description": "Size of the mouse player's square hitbox in game units (a block is 30).",
-			"default": 12, "min": 2, "max": 40
+			"default": 12,
+			"min": 2,
+			"max": 40
 		},
 		"grace-ms": {
 			"type": "int",
 			"name": "Spawn Safety (ms)",
 			"description": "After starting or respawning, the mouse can't die for this long so it can get into position.",
-			"default": 600, "min": 0, "max": 3000
+			"default": 600,
+			"min": 0,
+			"max": 3000
 		},
 		"tether-blocks": {
 			"type": "int",
 			"name": "Tether Length (blocks)",
 			"description": "Tether mode: how far the mouse may get from the player before both die.",
-			"default": 5, "min": 1, "max": 30
+			"default": 5,
+			"min": 1,
+			"max": 30
 		},
 		"block-clicks": {
 			"type": "bool",
@@ -37,6 +43,36 @@
 			"type": "bool",
 			"name": "Show Mouse Hitbox",
 			"default": true
+		},
+		"portal-ms": {
+			"type": "int",
+			"name": "Portal Safety (ms)",
+			"description": "After player 1 goes through a portal (gamemode, gravity, mirror, size, dual, speed), the mouse can't die for this long.",
+			"default": 400,
+			"min": 0,
+			"max": 2000
+		},
+		"keep-away-blocks": {
+			"type": "int",
+			"name": "Keep Away Distance (blocks)",
+			"default": 2,
+			"min": 1,
+			"max": 10
+		},
+		"light-radius": {
+			"type": "int",
+			"name": "Flashlight Size",
+			"default": 90,
+			"min": 30,
+			"max": 300
+		},
+		"still-ms": {
+			"type": "int",
+			"name": "Keep Moving Time (ms)",
+			"description": "How long the mouse may stay still in Keep Moving and Hardcore.",
+			"default": 1000,
+			"min": 300,
+			"max": 5000
 		}
 	}
 }
