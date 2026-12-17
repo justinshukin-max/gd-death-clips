@@ -5,7 +5,7 @@
 	},
 	"id": "jim.mouse-coop",
 	"name": "Mouse Co-op",
-	"version": "v1.3.0",
+	"version": "v1.3.1",
 	"developer": "Jim",
 	"description": "A second player plays with the mouse. If the mouse touches any obstacle, both players die.",
 	"settings": {
@@ -43,14 +43,6 @@
 			"type": "bool",
 			"name": "Show Mouse Hitbox",
 			"default": true
-		},
-		"portal-ms": {
-			"type": "int",
-			"name": "Portal Safety (ms)",
-			"description": "After player 1 goes through a portal (gamemode, gravity, mirror, size, dual, speed), the mouse can't die for this long.",
-			"default": 400,
-			"min": 0,
-			"max": 2000
 		},
 		"keep-away-blocks": {
 			"type": "int",

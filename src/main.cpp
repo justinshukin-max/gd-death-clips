@@ -10,7 +10,6 @@
 #include <Geode/modify/UILayer.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/binding/TeleportPortalObject.hpp>
-#include "transition.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -181,9 +180,6 @@ class $modify(CoopPlayLayer, PlayLayer) {
         bool havePlayerPos = false;
         CCPoint stillAnchor = CCPoint(0, 0);
         float stillTime = 0.f;
-        coop::PlayerState prevState;
-        CCPoint lastOffset = CCPoint(0, 0); // dot position relative to player 1 last frame
-        bool lastLeft = false;
         std::vector<GameObject*> portals;    // blue teleport portals
         float tpCooldown = 0.f;
 
@@ -426,40 +422,14 @@ class $modify(CoopPlayLayer, PlayLayer) {
         CCPoint playerScreen = toScreen(m_player1);
         CCPoint playerPos = toObjectLayer(m_player1);
 
-        // What player 1 just did (see transition.hpp, unit-tested in tests/):
-        // orbs, pads, gravity, speed, size and camera effects leave the mouse alone;
-        // gamemode/dual portals only give a moment of safety; only a real screen jump
-        // (teleport, mirror flip) moves the dot along with player 1.
-        coop::PlayerState cur;
-        {
-            auto p = m_player1;
-            cur.x = playerPos.x; cur.y = playerPos.y;
-            cur.goingLeft = p->m_isGoingLeft;
-            cur.sideways = p->m_isSideways;
-            cur.gamemode = p->m_isShip ? 1 : p->m_isBird ? 2 : p->m_isBall ? 3 : p->m_isDart ? 4 : p->m_isRobot ? 5 : p->m_isSpider ? 6 : p->m_isSwing ? 7 : 0;
-            cur.dual = m_gameState.m_isDualMode;
-        }
+        // Player 1's portals, orbs and pads never move the mouse. The only exception is
+        // Tether: if player 1 teleports far away, the mouse gets a moment to catch up
+        // instead of dying instantly (the cursor itself isn't moved).
         bool placed = false;
-        if (f->havePlayerPos && !f->warpPending) {
-            auto act = coop::decide(f->prevState, cur, dt);
-            if (act != coop::Action::None)
-                f->grace = std::max(f->grace, (float)setting<int64_t>("portal-ms") / 1000.f);
-            if (act == coop::Action::Carry) {
-                CCPoint off = f->lastOffset;
-                coop::carryOffset(off.x, off.y, f->prevState, cur);
-                f->dotScreen = m_objectLayer->convertToWorldSpace(playerPos + off);
-                f->dotScreen.x = std::clamp(f->dotScreen.x, 0.f, win.width);
-                f->dotScreen.y = std::clamp(f->dotScreen.y, 0.f, win.height);
-                geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
-                f->resumeWarp = false;
-                f->stillTime = 0.f;
-                placed = true;
-            }
-        }
-        f->prevState = cur;
+        if (d.tether && f->havePlayerPos && ccpDistance(playerPos, f->lastPlayerPos) > std::max(150.f, 2200.f * dt))
+            f->grace = std::max(f->grace, 1.0f);
         f->lastPlayerPos = playerPos;
         f->havePlayerPos = true;
-        f->lastLeft = m_player1->m_isGoingLeft;
         if (f->tpCooldown > 0.f) f->tpCooldown -= dt;
 
         if (f->warpPending) {
@@ -509,7 +479,6 @@ class $modify(CoopPlayLayer, PlayLayer) {
                 break;
             }
         }
-        f->lastOffset = dotPos - playerPos;
         f->dot->setPosition(dotPos);
         if (f->ring) f->ring->setPosition(playerPos);
         if (f->light) f->light->setPosition(this->convertToNodeSpace(f->dotScreen));
