@@ -161,6 +161,7 @@ static bool squareHits(GameObject* o, CCPoint p, float h) {
 class CoopProbe : public CCNode {
 public:
     coop::Projection proj;
+    int draws = 0; // how many frames the level has been drawn
     static CoopProbe* create() {
         auto r = new CoopProbe();
         if (r->init()) { r->autorelease(); return r; }
@@ -174,6 +175,7 @@ public:
         kmMat4Multiply(&m, &pr, &mv);
         auto win = CCDirector::get()->getWinSize();
         proj.set(m.mat, win.width, win.height);
+        draws++;
     }
 };
 
@@ -229,6 +231,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
 
         float grace = 0.f;
         bool warpPending = true;
+        int warpUntilDraw = 2; // keep the mouse on player 1 until the new screen has been drawn
         bool resumeSnap = false;
         bool dotDead = false;
         CCPoint dotScreen = CCPoint(0, 0);
@@ -303,6 +306,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
 
         f->grace = graceTime();
         f->warpPending = true;
+        f->warpUntilDraw = (f->probe ? f->probe->draws : 0) + 2;
         return true;
     }
 
@@ -312,6 +316,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         if (f->mode < 0) return;
         f->grace = graceTime();
         f->warpPending = true;
+        f->warpUntilDraw = (f->probe ? f->probe->draws : 0) + 2;
         f->dotDead = false;
         f->bucketTimer = 0.f;
         f->havePlayerPos = false;
@@ -513,10 +518,16 @@ class $modify(CoopPlayLayer, PlayLayer) {
         if (f->tpCooldown > 0.f) f->tpCooldown -= dt;
 
         if (f->warpPending) {
-            // the dot starts right on player 1
+            // The dot starts right on player 1: at the level start, a start position,
+            // a practice checkpoint or any restart. It stays pinned there until the game
+            // has drawn the new screen at least twice, because the camera jumps to the
+            // start position after the restart and the first frame still shows the old view.
             f->dotScreen = playerScreen;
             geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
-            f->warpPending = false;
+            if (f->probe && f->probe->draws >= f->warpUntilDraw && f->probe->proj.valid) {
+                f->warpPending = false;
+                f->grace = graceTime(); // the safe time starts once the mouse is in place
+            }
             f->resumeSnap = false;
             f->stillAnchor = f->dotScreen;
             f->stillTime = 0.f;
@@ -561,7 +572,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         if (f->light) f->light->setPosition(this->convertToNodeSpace(f->dotScreen));
 
         bool alive = !m_player1->m_isDead && !m_hasCompletedLevel && !f->dotDead;
-        bool safe = f->grace > 0.f;
+        bool safe = f->grace > 0.f || f->warpPending;
 
         float stillLimit = (float)setting<int64_t>("still-ms") / 1000.f;
         if (d.keepMoving && alive) {
