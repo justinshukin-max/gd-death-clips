@@ -1,12 +1,11 @@
-# AutoSolver
+# Mouse Co-op
 
-**AutoSolve** (level page): the level opens behind a full-screen solver screen and is solved with Geometry Dash's own physics, so every mode, portal, orb and trigger behaves exactly like the real game.
+Press **Co-op** on a level page, pick a mode, and the level starts like normal.
+Player 1 plays with the keyboard. Player 2 is the mouse: a blue dot that starts on
+player 1. If the dot touches an obstacle, both players die.
 
-- Retries from practice checkpoints right before each death
-- Ranks its options and re-times recent inputs when it gets stuck
-- Every solution is replayed from the start before it counts
-- Export as `.json`, `.gdr` or `.gdr2`, or press **Play** to watch it
-
-**Play Macro** (level page): pick a `.json`, `.gdr` or `.gdr2` macro and watch it play.
-
-Your stats are protected: solving and macro playback never record attempts, jumps, best percentages or completions.
+Modes:
+- **Classic**: spikes, saws, monsters, blocks, slopes and breakable blocks all kill.
+- **Spikes Only**: only spikes, saws and monsters kill. Blocks are safe.
+- **Tether**: Classic, and the mouse also has to stay close to player 1.
+- **Chase**: Spikes Only, but the mouse has to stay ahead of player 1.

@@ -3,164 +3,40 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"id": "jim.autosolver",
-	"name": "AutoSolver",
-	"version": "v1.16.1",
+	"id": "jim.mouse-coop",
+	"name": "Mouse Co-op",
+	"version": "v1.0.0",
 	"developer": "Jim",
-	"description": "Solves levels behind a full-screen solver screen using Geometry Dash's own physics, then exports the macro as .json, .gdr or .gdr2.",
+	"description": "A second player plays with the mouse. If the mouse touches any obstacle, both players die.",
 	"settings": {
-		"max-sims": {
+		"dot-size": {
 			"type": "int",
-			"name": "Max Simulations",
-			"default": 2000000,
-			"min": 1000,
-			"max": 100000000
+			"name": "Mouse Hitbox Size",
+			"description": "Size of the mouse player's square hitbox in game units (a block is 30).",
+			"default": 12, "min": 2, "max": 40
 		},
-		"search-back": {
+		"grace-ms": {
 			"type": "int",
-			"name": "Search Window (ticks)",
-			"description": "How far before a death (240 TPS ticks) to try inputs.",
-			"default": 160,
-			"min": 5,
-			"max": 600
+			"name": "Spawn Safety (ms)",
+			"description": "After starting or respawning, the mouse can't die for this long so it can get into position.",
+			"default": 600, "min": 0, "max": 3000
 		},
-		"lookahead": {
+		"tether-blocks": {
 			"type": "int",
-			"name": "Survival Lookahead (ticks)",
-			"default": 40,
-			"min": 5,
-			"max": 480
+			"name": "Tether Length (blocks)",
+			"description": "Tether mode: how far the mouse may get from the player before both die.",
+			"default": 5, "min": 1, "max": 30
 		},
-		"safe-interval": {
-			"type": "int",
-			"name": "Safe Point Interval (ticks)",
-			"default": 120,
-			"min": 10,
-			"max": 2400
-		},
-		"ticks-per-batch": {
-			"type": "int",
-			"name": "Ticks Per Batch",
-			"default": 8,
-			"min": 1,
-			"max": 60
-		},
-		"frame-budget": {
-			"type": "int",
-			"name": "Simulation Time Per Frame (ms)",
-			"default": 45,
-			"min": 2,
-			"max": 100
-		},
-		"safe-points": {
+		"block-clicks": {
 			"type": "bool",
-			"name": "Use Safe Points",
+			"name": "Mouse Clicks Don't Jump",
+			"description": "In co-op, clicking doesn't make player 1 jump, so the mouse player can't jump for them. Player 1 uses the keyboard.",
 			"default": true
 		},
-		"choices": {
-			"type": "int",
-			"name": "Options Before Choosing",
-			"description": "How many working options to find at each decision before continuing with the one that survives longest.",
-			"default": 1,
-			"min": 1,
-			"max": 10
-		},
-		"repair-depth": {
-			"type": "int",
-			"name": "Repair Depth",
-			"description": "When it dies, also try re-timing this many of the most recent inputs (fixes 'right idea, slightly off' timing). 0 = off.",
-			"default": 4,
-			"min": 0,
-			"max": 12
-		},
-		"learn-weight": {
-			"type": "int",
-			"name": "Learning Strength",
-			"default": 400,
-			"min": 0,
-			"max": 5000
-		},
-		"prune-air-taps": {
+		"show-hitbox": {
 			"type": "bool",
-			"name": "Skip Mid-Air Taps",
-			"description": "Don't test taps in mid-air for cube/ball/spider/robot (they do nothing).",
+			"name": "Show Mouse Hitbox",
 			"default": true
-		},
-		"skip-resim": {
-			"type": "bool",
-			"name": "Reuse Last Attempt",
-			"default": true
-		},
-		"dead-end-after": {
-			"type": "int",
-			"name": "Dead-End Cut-Off (experimental)",
-			"description": "0 = off. Faster on very hard levels, slower on some others.",
-			"default": 0,
-			"min": 0,
-			"max": 400
-		},
-		"interleave": {
-			"type": "int",
-			"name": "Mix Input Types (experimental)",
-			"default": 0,
-			"min": 0,
-			"max": 20
-		},
-		"center-inputs": {
-			"type": "bool",
-			"name": "Prefer Safe Timings",
-			"description": "Try inputs from the middle of their usual timing window first, so the macro isn't full of last-possible-frame inputs. Edge timings are the last resort.",
-			"default": true
-		},
-		"fast-batch": {
-			"type": "int",
-			"name": "Fast Steps (ticks per GD call)",
-			"description": "Away from where the player is expected to die, physics runs this many ticks per call, so GD's per-call visual work happens far less often. Small steps are still used near deaths.",
-			"default": 60, "min": 1, "max": 240
-		},
-		"keep-distance": {
-			"type": "int",
-			"name": "Keep Distance From Hazards",
-			"description": "Ship, wave and swing only: while solving, getting closer than this (game units, a block is 30) to a spike or saw counts as a death, so it flies through the middle instead of scraping walls. Where it can't, that part uses real hitboxes. Cube-like modes always use real hitboxes. 0 = off.",
-			"default": 6, "min": 0, "max": 20
-		},
-		"comfort-distance": {
-			"type": "int",
-			"name": "Comfortable Distance",
-			"description": "Among options that work, ones that stay at least this far from hazards are taken right away; otherwise the one with the most room is used.",
-			"default": 12, "min": 0, "max": 40
-		},
-		"clean-choices": {
-			"type": "int",
-			"name": "Clean Choices",
-			"description": "How many working options to compare (by distance from hazards) before picking one, when none has comfortable room.",
-			"default": 1, "min": 1, "max": 10
-		},
-		"safety-margin": {
-			"type": "int",
-			"name": "Safety Margin (ticks)",
-			"description": "While solving, an input only counts as good if it also works this many ticks (1/240 s) earlier and later. Frame-perfect inputs are used only as a last resort. 0 = off.",
-			"default": 2, "min": 0, "max": 24
-		},
-		"polish-replays": {
-			"type": "int",
-			"name": "Safer Timings Pass (replays)",
-			"description": "After solving, each input is moved to the middle of the range of frames that still beat the level (every change is verified by a full replay). This is the most replays it may use. 0 = off.",
-			"default": 600, "min": 0, "max": 5000
-		},
-		"widen-when-stuck": {
-			"type": "bool",
-			"name": "Widen Search When Stuck (experimental)",
-			"description": "After 1500 simulations with no progress, re-open decisions with a wider search (further back, bigger re-timings, dropping inputs). Slower on most levels in testing.",
-			"default": false
-		},
-		"portal-window": {
-			"type": "int",
-			"name": "Portal Focus (experimental)",
-			"description": "0 = off. After a death within this many ticks of a game-mode change, also re-time / insert inputs just before the portal. Was slower in testing.",
-			"default": 0,
-			"min": 0,
-			"max": 400
 		}
 	}
 }
