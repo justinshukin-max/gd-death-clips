@@ -9,6 +9,7 @@
 #include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/modify/UILayer.hpp>
 #include <Geode/ui/Popup.hpp>
+#include <Geode/binding/TeleportPortalObject.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -180,6 +181,10 @@ class $modify(CoopPlayLayer, PlayLayer) {
         CCPoint stillAnchor = CCPoint(0, 0);
         float stillTime = 0.f;
         int lastPortalSig = -1;
+        CCPoint lastOffset = CCPoint(0, 0); // dot position relative to player 1 last frame
+        bool lastLeft = false;
+        std::vector<GameObject*> portals;    // blue teleport portals
+        float tpCooldown = 0.f;
 
         float drawnSize = -1.f;
         int drawnState = -1;
@@ -294,10 +299,15 @@ class $modify(CoopPlayLayer, PlayLayer) {
             f->lastCount = count;
             f->obstacles.clear();
             f->lastMid.clear();
+            f->portals.clear();
             for (unsigned int i = 0; i < count; i++) {
                 auto o = static_cast<GameObject*>(m_objects->objectAtIndex(i));
                 if (!o) continue;
                 auto t = o->m_objectType;
+                if (t == GameObjectType::TeleportPortal) {
+                    auto tp = static_cast<TeleportPortalObject*>(o);
+                    if (!tp->m_isYellowPortal && tp->m_orangePortal) f->portals.push_back(o);
+                }
                 // blocks are kept even in Spikes Only so the pass-through learning sees them
                 if (isHazardType(t) || isBlockType(t)) {
                     f->obstacles.push_back(o);
@@ -416,28 +426,36 @@ class $modify(CoopPlayLayer, PlayLayer) {
         CCPoint playerScreen = toScreen(m_player1);
         CCPoint playerPos = toObjectLayer(m_player1);
 
-        // teleport portals / spider teleports move the player far in one frame
-        if (f->havePlayerPos && !f->warpPending && ccpDistance(playerPos, f->lastPlayerPos) > 90.f) {
-            if (d.tether) f->warpPending = true;
-            f->grace = std::max(f->grace, 0.4f);
-        }
-        f->lastPlayerPos = playerPos;
-        f->havePlayerPos = true;
-
-        // portals (gamemode, gravity, mirror, size, dual, speed) can flip or jump the screen,
-        // so the mouse gets a moment to follow instead of dying from the transition
+        // Portals: teleports jump the player, mirror portals flip the screen, others change
+        // the gamemode. The dot comes along and stays where it was relative to player 1,
+        // like it went through the portal too.
+        bool transition = f->havePlayerPos && ccpDistance(playerPos, f->lastPlayerPos) > 90.f;
         {
             auto p = m_player1;
             int sig = (p->m_isShip << 0) | (p->m_isBird << 1) | (p->m_isBall << 2) | (p->m_isDart << 3) |
                       (p->m_isRobot << 4) | (p->m_isSpider << 5) | (p->m_isSwing << 6) | (p->m_isUpsideDown << 7) |
                       (p->m_isGoingLeft << 8) | (p->m_isSideways << 9) | ((int)m_gameState.m_isDualMode << 10) |
                       ((p->m_vehicleSize < 0.9f) << 11) | (((int)std::round(p->m_playerSpeed * 10.f) & 63) << 12);
-            if (f->lastPortalSig != -1 && sig != f->lastPortalSig) {
-                f->grace = std::max(f->grace, (float)setting<int64_t>("portal-ms") / 1000.f);
-                f->stillTime = 0.f;
-            }
+            if (f->lastPortalSig != -1 && sig != f->lastPortalSig) transition = true;
             f->lastPortalSig = sig;
         }
+        bool placed = false;
+        if (transition && !f->warpPending) {
+            CCPoint off = f->lastOffset;
+            if (m_player1->m_isGoingLeft != f->lastLeft) off.x = -off.x; // mirror portal: ahead stays ahead
+            f->dotScreen = m_objectLayer->convertToWorldSpace(playerPos + off);
+            f->dotScreen.x = std::clamp(f->dotScreen.x, 0.f, win.width);
+            f->dotScreen.y = std::clamp(f->dotScreen.y, 0.f, win.height);
+            geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+            f->resumeWarp = false;
+            f->grace = std::max(f->grace, (float)setting<int64_t>("portal-ms") / 1000.f);
+            f->stillTime = 0.f;
+            placed = true;
+        }
+        f->lastPlayerPos = playerPos;
+        f->havePlayerPos = true;
+        f->lastLeft = m_player1->m_isGoingLeft;
+        if (f->tpCooldown > 0.f) f->tpCooldown -= dt;
 
         if (f->warpPending) {
             // the dot starts right on player 1
@@ -447,6 +465,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
             f->resumeWarp = false;
             f->stillAnchor = f->dotScreen;
             f->stillTime = 0.f;
+        } else if (placed) {
         } else if (f->resumeWarp) {
             geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
             f->resumeWarp = false;
@@ -464,6 +483,28 @@ class $modify(CoopPlayLayer, PlayLayer) {
         }
 
         CCPoint dotPos = m_objectLayer->convertToNodeSpace(f->dotScreen);
+        // the mouse touching a blue teleport portal comes out of its orange one
+        if (!placed && f->tpCooldown <= 0.f) {
+            float h = (float)setting<int64_t>("dot-size") / 2.f;
+            for (auto o : f->portals) {
+                if (!isLive(o)) continue;
+                CCRect const& r = o->getObjectRect();
+                if (dotPos.x + h < r.getMinX() || dotPos.x - h > r.getMaxX() || dotPos.y + h < r.getMinY() || dotPos.y - h > r.getMaxY()) continue;
+                auto out = static_cast<TeleportPortalObject*>(o)->m_orangePortal;
+                CCRect const& r2 = out->getObjectRect();
+                CCPoint rel = dotPos - CCPoint(r.getMidX(), r.getMidY());
+                dotPos = CCPoint(r2.getMidX(), r2.getMidY()) + rel;
+                f->dotScreen = m_objectLayer->convertToWorldSpace(dotPos);
+                f->dotScreen.x = std::clamp(f->dotScreen.x, 0.f, win.width);
+                f->dotScreen.y = std::clamp(f->dotScreen.y, 0.f, win.height);
+                dotPos = m_objectLayer->convertToNodeSpace(f->dotScreen);
+                geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+                f->tpCooldown = 0.3f;
+                f->grace = std::max(f->grace, 0.25f);
+                break;
+            }
+        }
+        f->lastOffset = dotPos - playerPos;
         f->dot->setPosition(dotPos);
         if (f->ring) f->ring->setPosition(playerPos);
         if (f->light) f->light->setPosition(this->convertToNodeSpace(f->dotScreen));
