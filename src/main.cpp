@@ -134,7 +134,7 @@ static bool dotHits(GameObject* o, CCPoint p, float h) {
         int corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (auto& k : corners) {
             if (k[0] == -cx && k[1] == -cy) continue; // the empty corner
-            tri[n++] = {mx + k[0] * hw, my + k[1] * hh};
+            tri[n++] = CCPoint(mx + k[0] * hw, my + k[1] * hh);
         }
         return satOverlap(dot, 4, tri, 3);
     }
