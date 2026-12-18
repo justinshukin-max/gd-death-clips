@@ -48,6 +48,7 @@ public:
     float speed = 2600.f;    // max mouse speed, screen px / s
     float margin = 3.f;      // extra safety around the hitbox (level units)
     bool wiggle = false;     // Keep Moving mode: never sit still
+    bool havePrefer = false; V prefer; // where a player would want to be (screen)
     float lookahead[2] = {0.12f, 0.30f}; // Chase mode uses a longer second lookahead (0.45s)
 
     // returns where the dot should be this frame (screen space)
@@ -179,6 +180,7 @@ public:
         float dl = len(drift);
         V pref{w.W * 0.5f, w.H * 0.5f};
         if (dl > 1e-3f) pref = pref - drift * (w.W * 0.18f / dl);
+        if (havePrefer) pref = prefer; // play next to player 1, like a second player
 
         stillTime = len(cur - lastPos) < 3.f ? stillTime + dt : 0.f;
         lastPos = cur;

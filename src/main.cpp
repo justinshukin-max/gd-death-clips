@@ -281,8 +281,22 @@ static bool isBlockType(GameObjectType t) {
 
 // Can this object hurt right now? Same things the player ignores are ignored:
 // toggled-off groups, broken/disabled objects, "No Touch" and "Passable".
+static bool isPortalType(GameObjectType t) {
+    switch (t) {
+        case GameObjectType::InverseGravityPortal: case GameObjectType::NormalGravityPortal: case GameObjectType::ShipPortal:
+        case GameObjectType::CubePortal: case GameObjectType::InverseMirrorPortal: case GameObjectType::NormalMirrorPortal:
+        case GameObjectType::BallPortal: case GameObjectType::RegularSizePortal: case GameObjectType::MiniSizePortal:
+        case GameObjectType::UfoPortal: case GameObjectType::DualPortal: case GameObjectType::SoloPortal:
+        case GameObjectType::WavePortal: case GameObjectType::RobotPortal: case GameObjectType::TeleportPortal:
+        case GameObjectType::SpiderPortal: case GameObjectType::SwingPortal: case GameObjectType::GravityTogglePortal:
+            return true;
+        default: return false;
+    }
+}
+
 static bool isLive(GameObject* o) {
     if (!o) return false;
+    if (isPortalType(o->m_objectType)) return false; // portals never kill the mouse
     if (o->m_isDisabled || o->m_isGroupDisabled) return false;
     if (o->m_isNoTouch || o->m_isPassable) return false;
     return true;
@@ -901,6 +915,14 @@ class $modify(CoopPlayLayer, PlayLayer) {
             w.portals.push_back(p);
         }
         float half = (float)setting<int64_t>("dot-size") / 2.f;
+        // play like a second player: stay with player 1, a little ahead of them
+        {
+            CCPoint pp = levelToScreen(toObjectLayer(m_player1));
+            CCPoint ahead = levelToScreen(toObjectLayer(m_player1) + CCPoint(m_player1->m_isGoingLeft ? -60.f : 60.f, 25.f));
+            f->botBrain.havePrefer = true;
+            f->botBrain.prefer = {std::clamp(ahead.x, 30.f, win.width - 30.f), std::clamp(ahead.y, 30.f, win.height - 30.f)};
+            (void)pp;
+        }
         auto np = f->botBrain.step(w, {cur.x, cur.y}, dt, half);
         return CCPoint(np.x, np.y);
     }
@@ -936,8 +958,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
             // has drawn the new screen at least twice, because the camera jumps to the
             // start position after the restart and the first frame still shows the old view.
             f->dotScreen = playerScreen;
-            if (!f->bot) geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
-            else f->botBrain.reset();
+            geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+            if (f->bot) f->botBrain.reset();
             if (f->probe && f->probe->draws >= f->warpUntilDraw && f->probe->proj.valid) {
                 f->warpPending = false;
                 f->grace = graceTime(); // the safe time starts once the mouse is in place
@@ -948,6 +970,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         } else if (placed) {
         } else if (f->bot) {
             f->dotScreen = botStep(dt, f->dotScreen); // the bot plays player 2
+            geode::cocos::setMousePos(f->dotScreen);   // and moves your real mouse with it
         } else {
             CCPoint m = geode::cocos::getMousePos();
             m.x = std::clamp(m.x, 0.f, win.width);   // the dot can't leave the screen
@@ -978,9 +1001,9 @@ class $modify(CoopPlayLayer, PlayLayer) {
                 f->dotScreen.x = std::clamp(f->dotScreen.x, 0.f, win.width);
                 f->dotScreen.y = std::clamp(f->dotScreen.y, 0.f, win.height);
                 dotPos = screenToLevel(f->dotScreen);
-                if (!f->bot) geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+                geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
                 f->tpCooldown = 0.3f;
-                f->grace = std::max(f->grace, 0.25f);
+                f->grace = std::max(f->grace, 0.4f); // coming out of a portal never kills
                 break;
             }
         }
