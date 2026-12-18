@@ -17,6 +17,7 @@
 #include "projection.hpp"
 #include "mqtt.hpp"
 #include "session.hpp"
+#include "bot.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -70,6 +71,7 @@ static bool g_coopPress = false;  // inside the Co-op button's own onPlay call
 static coopnet::Mqtt* g_net = nullptr;
 static coopnet::Session g_ses;
 static bool g_nextOnline = false;  // the level about to open is an online game
+static bool g_nextBot = false;     // the level about to open has the cursor bot as player 2
 static bool g_onlineRun = false;   // the current level is an online game
 static bool g_follower = false;    // this game follows the main player's (mouse player or watcher)
 static bool g_onlineMain = false;  // this player is the main player
@@ -433,6 +435,14 @@ class $modify(CoopPlayLayer, PlayLayer) {
         float drawnSize = -1.f;
         int drawnState = -1;
 
+        // cursor bot
+        bool bot = false;
+        coopbot::Bot botBrain;
+        std::unordered_map<GameObject*, CCPoint> lastMidOf;
+        CCPoint lastViewCenter = CCPoint(0, 0);
+        bool haveView = false;
+        CCPoint camVel = CCPoint(0, 0);
+
         // online
         bool online = false;
         bool ownDot = true;       // false for the online main player / watchers
@@ -463,6 +473,9 @@ class $modify(CoopPlayLayer, PlayLayer) {
         auto f = m_fields.self();
         f->mode = mode;
         f->online = online;
+        f->bot = g_nextBot && !online;
+        if (f->bot) f->mode = mode = Classic; // the bot plays Classic only
+        g_nextBot = false;
         if (online) {
             f->role = g_ses.myRole();
             f->ownDot = f->role == coopnet::RoleMouse;
@@ -481,7 +494,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         f->dot->setID("coop-dot"_spr);
         this->addChild(f->dot, 1001);
         g_mirrorMode = def().mirror;
-        g_overlayPaused = f->ownDot;
+        g_overlayPaused = f->ownDot && !f->bot;
 
         if (d.tether || d.keepAway) {
             f->ring = CCDrawNode::create();
@@ -508,7 +521,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
             this->addChild(f->dark, 900);
         }
 
-        std::string title = fmt::format("Co-op: {}", d.name);
+        std::string title = f->bot ? std::string("Co-op: Classic  -  Bot is player 2") : fmt::format("Co-op: {}", d.name);
         if (online)
             title = fmt::format("Online Co-op: {}  -  you: {}", d.name, coopnet::roleName(f->role));
         f->label = CCLabelBMFont::create(title.c_str(), "goldFont.fnt");
@@ -804,6 +817,94 @@ class $modify(CoopPlayLayer, PlayLayer) {
         this->destroyPlayer(m_player1, hit);
     }
 
+    // What the bot sees: obstacles near the screen, their speed, the view's motion, portals.
+    struct BotWorld : coopbot::World {
+        CoopPlayLayer* pl = nullptr;
+        std::vector<GameObject*> objs;
+        std::vector<coopbot::V> vels;
+        coopbot::V toLevel(coopbot::V s) const override { auto p = pl->screenToLevel(CCPoint(s.x, s.y)); return {p.x, p.y}; }
+        coopbot::V toScreen(coopbot::V l) const override { auto p = pl->levelToScreen(CCPoint(l.x, l.y)); return {p.x, p.y}; }
+        int obstacleCount() const override { return (int)objs.size(); }
+        void obstacleBox(int i, coopbot::V& mn, coopbot::V& mx) const override {
+            auto o = objs[i];
+            CCRect const& r = o->getObjectRect();
+            float ex = 0.f;
+            if (!isRightAngle(o->getObjectRotation())) ex = std::max(r.size.width, r.size.height) * 0.5f; // rotated: be generous
+            mn = {r.getMinX() - ex, r.getMinY() - ex};
+            mx = {r.getMaxX() + ex, r.getMaxY() + ex};
+        }
+        bool obstacleHits(int i, coopbot::V p, float h) const override { return squareHits(objs[i], CCPoint(p.x, p.y), h); }
+        coopbot::V obstacleVel(int i) const override { return vels[i]; }
+    };
+
+    CCPoint botStep(float dt, CCPoint cur) {
+        auto f = m_fields.self();
+        auto win = CCDirector::get()->getWinSize();
+        BotWorld w;
+        w.pl = this;
+        w.W = win.width;
+        w.H = win.height;
+        // how the view moves through the level (smoothed)
+        CCPoint vc = screenToLevel(CCPoint(win.width / 2.f, win.height / 2.f));
+        if (f->haveView && dt > 0.f) {
+            CCPoint v = (vc - f->lastViewCenter) * (1.f / dt);
+            if (ccpLength(v) > 5000.f) v = f->camVel; // a jump (teleport / restart), not motion
+            f->camVel = f->camVel * 0.6f + v * 0.4f;
+        }
+        f->lastViewCenter = vc;
+        f->haveView = true;
+        w.camVel = {f->camVel.x, f->camVel.y};
+
+        // obstacles around what's on screen
+        float minX = 1e30f, maxX = -1e30f;
+        for (auto c : {CCPoint(0, 0), CCPoint(win.width, 0), CCPoint(0, win.height), CCPoint(win.width, win.height)}) {
+            auto l = screenToLevel(c);
+            minX = std::min(minX, l.x);
+            maxX = std::max(maxX, l.x);
+        }
+        refreshObstacles((minX + maxX) / 2.f);
+        std::unordered_set<GameObject*> seen;
+        int b0 = (int)std::floor((minX - 300.f) / kBucket), b1 = (int)std::floor((maxX + 400.f) / kBucket);
+        std::unordered_map<GameObject*, CCPoint> mids;
+        for (int b = b0; b <= b1; b++) {
+            auto it = f->buckets.find(b);
+            if (it == f->buckets.end()) continue;
+            for (auto o : it->second) {
+                if (!isLive(o) || f->passable.count(o) || !seen.insert(o).second) continue;
+                CCRect const& r = o->getObjectRect();
+                CCPoint mid(r.getMidX(), r.getMidY());
+                coopbot::V v{};
+                auto lm = f->lastMidOf.find(o);
+                if (lm != f->lastMidOf.end() && dt > 0.f) {
+                    CCPoint d = (mid - lm->second) * (1.f / dt);
+                    if (ccpLength(d) < 3000.f) v = {d.x, d.y};
+                }
+                mids[o] = mid;
+                w.objs.push_back(o);
+                w.vels.push_back(v);
+            }
+        }
+        f->lastMidOf = std::move(mids);
+        // blue teleport portals and where they lead
+        for (auto o : f->portals) {
+            if (!isLive(o)) continue;
+            auto out = static_cast<TeleportPortalObject*>(o)->m_orangePortal;
+            if (!out) continue;
+            CCRect const& r = o->getObjectRect();
+            CCRect const& r2 = out->getObjectRect();
+            if (r.getMaxX() < minX - 300.f || r.getMinX() > maxX + 400.f) continue;
+            coopbot::Portal p;
+            p.inMin = {r.getMinX(), r.getMinY()};
+            p.inMax = {r.getMaxX(), r.getMaxY()};
+            p.inCenter = {r.getMidX(), r.getMidY()};
+            p.outCenter = {r2.getMidX(), r2.getMidY()};
+            w.portals.push_back(p);
+        }
+        float half = (float)setting<int64_t>("dot-size") / 2.f;
+        auto np = f->botBrain.step(w, {cur.x, cur.y}, dt, half);
+        return CCPoint(np.x, np.y);
+    }
+
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         auto f = m_fields.self();
@@ -835,7 +936,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
             // has drawn the new screen at least twice, because the camera jumps to the
             // start position after the restart and the first frame still shows the old view.
             f->dotScreen = playerScreen;
-            geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+            if (!f->bot) geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+            else f->botBrain.reset();
             if (f->probe && f->probe->draws >= f->warpUntilDraw && f->probe->proj.valid) {
                 f->warpPending = false;
                 f->grace = graceTime(); // the safe time starts once the mouse is in place
@@ -844,6 +946,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
             f->stillAnchor = f->dotScreen;
             f->stillTime = 0.f;
         } else if (placed) {
+        } else if (f->bot) {
+            f->dotScreen = botStep(dt, f->dotScreen); // the bot plays player 2
         } else {
             CCPoint m = geode::cocos::getMousePos();
             m.x = std::clamp(m.x, 0.f, win.width);   // the dot can't leave the screen
@@ -874,7 +978,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
                 f->dotScreen.x = std::clamp(f->dotScreen.x, 0.f, win.width);
                 f->dotScreen.y = std::clamp(f->dotScreen.y, 0.f, win.height);
                 dotPos = screenToLevel(f->dotScreen);
-                geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
+                if (!f->bot) geode::cocos::setMousePos(flipIfMirror(f->dotScreen));
                 f->tpCooldown = 0.3f;
                 f->grace = std::max(f->grace, 0.25f);
                 break;
@@ -1333,37 +1437,44 @@ public:
 // Local or Online?
 class ChoicePopup : public Popup {
 protected:
-    std::function<void()> m_local, m_online;
-    bool initChoice(std::function<void()> local, std::function<void()> online) {
-        if (!Popup::init(300.f, 170.f)) return false;
+    std::function<void()> m_local, m_online, m_bot;
+    bool initChoice(std::function<void()> local, std::function<void()> online, std::function<void()> bot) {
+        if (!Popup::init(360.f, 170.f)) return false;
         m_local = std::move(local);
         m_online = std::move(online);
+        m_bot = std::move(bot);
         this->setTitle("Co-op");
         auto size = m_mainLayer->getContentSize();
         auto menu = CCMenu::create();
         menu->setPosition(CCPoint(0, 0));
-        auto l = textButton("Local", this, menu_selector(ChoicePopup::onLocal), "GJ_button_01.png", 0.8f);
-        l->setPosition(CCPoint(size.width / 2.f - 65.f, size.height / 2.f));
-        auto o = textButton("Online", this, menu_selector(ChoicePopup::onOnline), "GJ_button_02.png", 0.8f);
-        o->setPosition(CCPoint(size.width / 2.f + 65.f, size.height / 2.f));
+        float cx = size.width / 2.f, y = size.height / 2.f;
+        auto l = textButton("Local", this, menu_selector(ChoicePopup::onLocal), "GJ_button_01.png", 0.7f);
+        l->setPosition(CCPoint(cx - 110.f, y));
+        auto o = textButton("Online", this, menu_selector(ChoicePopup::onOnline), "GJ_button_02.png", 0.7f);
+        o->setPosition(CCPoint(cx, y));
+        auto b2 = textButton("Bot", this, menu_selector(ChoicePopup::onBot), "GJ_button_03.png", 0.7f);
+        b2->setPosition(CCPoint(cx + 110.f, y));
         menu->addChild(l);
         menu->addChild(o);
+        menu->addChild(b2);
         m_mainLayer->addChild(menu);
-        auto a = smallLabel("Same computer", 0.5f);
-        a->setPosition(CCPoint(size.width / 2.f - 65.f, size.height / 2.f - 30.f));
-        auto b = smallLabel("Rooms with friends", 0.5f);
-        b->setPosition(CCPoint(size.width / 2.f + 65.f, size.height / 2.f - 30.f));
-        m_mainLayer->addChild(a);
-        m_mainLayer->addChild(b);
+        char const* subs[3] = {"Same computer", "Rooms with friends", "Bot plays the mouse\n(Classic)"};
+        for (int i = 0; i < 3; i++) {
+            auto t = smallLabel(subs[i], 0.45f);
+            t->setAlignment(kCCTextAlignmentCenter);
+            t->setPosition(CCPoint(cx + (i - 1) * 110.f, y - 32.f));
+            m_mainLayer->addChild(t);
+        }
         return true;
     }
     void onLocal(CCObject*) { auto f = m_local; Ref<ChoicePopup> self = this; Popup::onClose(nullptr); if (f) f(); }
     void onOnline(CCObject*) { auto f = m_online; Ref<ChoicePopup> self = this; Popup::onClose(nullptr); if (f) f(); }
+    void onBot(CCObject*) { auto f = m_bot; Ref<ChoicePopup> self = this; Popup::onClose(nullptr); if (f) f(); }
 
 public:
-    static ChoicePopup* create(std::function<void()> local, std::function<void()> online) {
+    static ChoicePopup* create(std::function<void()> local, std::function<void()> online, std::function<void()> bot) {
         auto r = new ChoicePopup();
-        if (r->initChoice(std::move(local), std::move(online))) { r->autorelease(); return r; }
+        if (r->initChoice(std::move(local), std::move(online), std::move(bot))) { r->autorelease(); return r; }
         delete r;
         return nullptr;
     }
@@ -1405,6 +1516,7 @@ class $modify(CoopLevelInfo, LevelInfoLayer) {
             if (auto p = CoopPopup::create([self, s](int mode) {
                     g_nextMode = mode;
                     g_nextOnline = false;
+                    g_nextBot = false;
                     g_coopPress = true;
                     self->onPlay(s);
                     g_coopPress = false;
@@ -1414,11 +1526,19 @@ class $modify(CoopLevelInfo, LevelInfoLayer) {
             if (levelID <= 0) { FLAlertLayer::create("Online Co-op", "Online needs an uploaded level so everyone has it.", "OK")->show(); return; }
             if (auto p = OnlinePopup::create(levelID, levelName)) p->show();
         };
-        if (auto c = ChoicePopup::create(local, online)) c->show();
+        auto bot = [self, s] { // the cursor bot plays player 2 (Classic)
+            g_nextMode = Classic;
+            g_nextOnline = false;
+            g_nextBot = true;
+            g_coopPress = true;
+            self->onPlay(s);
+            g_coopPress = false;
+        };
+        if (auto c = ChoicePopup::create(local, online, bot)) c->show();
     }
     void onPlay(CCObject* sender) {
         // a normal Play press never starts co-op, even after an earlier co-op press
-        if (!g_coopPress) { g_nextMode = -1; g_nextOnline = false; }
+        if (!g_coopPress) { g_nextMode = -1; g_nextOnline = false; g_nextBot = false; }
         LevelInfoLayer::onPlay(sender);
     }
 };

@@ -5,7 +5,7 @@
 	},
 	"id": "jim.mouse-coop",
 	"name": "Mouse Co-op",
-	"version": "v2.0.1",
+	"version": "v2.1.0",
 	"developer": "Jim",
 	"description": "Co-op where a second player plays with the mouse, on one computer or online in rooms. If a mouse touches any obstacle, everyone dies.",
 	"settings": {
