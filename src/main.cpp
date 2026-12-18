@@ -474,7 +474,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
         f->mode = mode;
         f->online = online;
         f->bot = g_nextBot && !online;
-        if (f->bot) f->mode = mode = Classic; // the bot plays Classic only
+        if (f->bot) f->mode = mode = 0; // the bot plays Classic only
         g_nextBot = false;
         if (online) {
             f->role = g_ses.myRole();
@@ -1527,7 +1527,7 @@ class $modify(CoopLevelInfo, LevelInfoLayer) {
             if (auto p = OnlinePopup::create(levelID, levelName)) p->show();
         };
         auto bot = [self, s] { // the cursor bot plays player 2 (Classic)
-            g_nextMode = Classic;
+            g_nextMode = 0; // Classic
             g_nextOnline = false;
             g_nextBot = true;
             g_coopPress = true;
