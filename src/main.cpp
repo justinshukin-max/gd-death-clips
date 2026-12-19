@@ -133,6 +133,7 @@ static void pumpNet() {
     double now = netNow();
     for (auto& m : g_net->drain()) g_ses.handle(m.topic, m.payload, now);
     g_ses.tick(now);
+    if (g_onlineRun && g_follower) g_ses.ping(now);
     flushNet();
 
     if (!g_ses.closedReason.empty()) {
@@ -167,6 +168,11 @@ static void pumpNet() {
 // Everyone except the main player runs the same level a little behind and never past
 // the last tick the main player reported, so each of the main player's inputs is
 // pressed on exactly the same tick it happened on.
+static coopnet::Snap s_lastSnap{0, 0, 0, 0, 0}, s_prevSnap{0, 0, 0, 0, 0};
+static double s_lastSnapAt = 0;
+static int s_snapCount = 0;
+static bool g_allowDeath = false; // a follower's player 1 only dies when the main player's does (or our mouse hit something)
+
 class $modify(CoopBaseLayer, GJBaseGameLayer) {
     bool isOnlineRun() {
         auto pl = PlayLayer::get();
@@ -175,44 +181,55 @@ class $modify(CoopBaseLayer, GJBaseGameLayer) {
     void update(float dt) {
         if (g_follower && isOnlineRun()) {
             int cur = (int)m_gameState.m_currentProgress;
+            // the main player died: show it here too
+            if (g_ses.mainDeathTick >= 0 && cur >= g_ses.mainDeathTick - (int)(g_ses.rtt * 120) && m_player1 && !m_player1->m_isDead) {
+                g_allowDeath = true;
+                PlayLayer::get()->destroyPlayer(m_player1, nullptr);
+                g_allowDeath = false;
+            }
             if (g_ses.takeReset(cur, m_player1 && m_player1->m_isDead)) {
+                s_snapCount = 0;
                 g_internalReset = true;
                 PlayLayer::get()->resetLevel();
                 g_internalReset = false;
                 return;
             }
-            int allowed = g_ses.allowedTicks(cur);
-            if (allowed <= 0) return; // wait for the main player
-            float tw = m_gameState.m_timeWarp > 0.f ? m_gameState.m_timeWarp : 1.f;
-            float catchUp = allowed > 120 ? 1.5f : 1.f; // fell far behind: catch up a little
-            dt = std::min(dt * catchUp, (float)allowed / (240.f * tw));
+            // Run in real time, right where the main player is now (their last report + half
+            // the ping), instead of waiting for each message. Small differences are eased out
+            // by speeding up/slowing down a few percent, so nothing freezes or lurches.
+            int est = g_ses.estimateMainTick(netNow());
+            if (est < 0) return; // the main player hasn't started yet
+            int diff = est - cur;
+            float scale = 1.f;
+            if (diff > 240) scale = 3.f;                 // over a second behind (loading): catch up fast
+            else scale = std::clamp(1.f + diff / 240.f, 0.85f, 1.25f);
+            dt *= scale;
         }
         GJBaseGameLayer::update(dt);
     }
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         bool run = isOnlineRun();
-        if (run && g_follower) {
-            for (auto const& ip : g_ses.inputsFor((int)m_gameState.m_currentProgress)) {
-                g_internalPress++;
-                GJBaseGameLayer::handleButton(ip.down, ip.button, ip.p1);
-                g_internalPress--;
-            }
-        }
+        if (run && g_follower) g_ses.inputsFor((int)m_gameState.m_currentProgress); // player 1 is a puppet (below), inputs aren't replayed
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         if (!run || isHalfTick || !m_player1) return;
         int tick = (int)m_gameState.m_currentProgress;
         if (g_onlineMain) {
             g_lastSnap = {tick, m_player1->m_position.x, m_player1->m_position.y, m_player1->getRotation(), m_player1->m_yVelocity};
         } else if (g_follower && !m_player1->m_isDead) {
-            // safety net: if this game ever drifts from the main player's, snap back
-            coopnet::Snap sn;
-            if (g_ses.snapFor(tick, sn)) {
+            // Player 1 is a puppet of the main player's real player: their newest position,
+            // moved on by its speed to "now" (half the ping + time since it arrived).
+            for (auto const& sn : g_ses.snapsUpTo(1 << 30)) { s_prevSnap = s_lastSnap; s_lastSnap = sn; s_lastSnapAt = netNow(); s_snapCount++; }
+            if (s_snapCount >= 2 && s_lastSnap.tick > s_prevSnap.tick) {
+                float secs = (s_lastSnap.tick - s_prevSnap.tick) / 240.f;
+                float vx = (s_lastSnap.x - s_prevSnap.x) / secs, vy = (s_lastSnap.y - s_prevSnap.y) / secs;
+                float ahead = (float)std::min(0.25, netNow() - s_lastSnapAt + g_ses.rtt / 2.0);
+                CCPoint target(s_lastSnap.x + vx * ahead, s_lastSnap.y + vy * ahead);
                 auto p = m_player1;
-                if (std::fabs(p->m_position.x - sn.x) > 6.f || std::fabs(p->m_position.y - sn.y) > 6.f) {
-                    p->m_position = CCPoint(sn.x, sn.y);
-                    p->setPosition(p->m_position);
-                    p->m_yVelocity = sn.yv;
-                }
+                // ease toward it (no popping), snap if far (teleports, restarts)
+                CCPoint d = target - p->m_position;
+                p->m_position = ccpLength(d) > 120.f ? target : p->m_position + d * 0.5f;
+                p->setPosition(p->m_position);
+                p->setRotation(s_lastSnap.rot);
             }
         }
     }
@@ -467,6 +484,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
         std::map<std::string, CCLabelBMFont*> nameLabels;
         CCLabelBMFont* info = nullptr;
         float infoTime = 0.f;
+        CCPoint prevDot = CCPoint(0, 0), curDot = CCPoint(0, 0);
+        bool havePrevDot = false;
     };
 
     static constexpr float kBucket = 150.f;
@@ -497,6 +516,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
             g_onlineMain = f->role == coopnet::RoleMain;
             g_follower = !g_onlineMain;
             g_ses.resetGame();
+            s_snapCount = 0;
         }
         auto const& d = def();
         auto win = CCDirector::get()->getWinSize();
@@ -603,6 +623,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
+        if (m_fields->online && g_follower && !g_allowDeath) return; // player 1 here is a puppet; only real deaths count
         PlayLayer::destroyPlayer(player, obj);
         auto f = m_fields.self();
         if (f->online && g_onlineMain && !f->sentDeath && m_player1 && m_player1->m_isDead) {
@@ -627,8 +648,11 @@ class $modify(CoopPlayLayer, PlayLayer) {
         for (auto const& [id, m] : g_ses.mice) {
             if (id == g_ses.myId) continue;
             seen.insert(id);
-            CCPoint sp = levelToScreen(CCPoint(m.x, m.y));
-            CCPoint edge = levelToScreen(CCPoint(m.x + size / 2.f, m.y));
+            // where their mouse is now: last position moved on by its speed (up to 1/4 s)
+            float ahead = std::min(0.25f, (float)(g_ses.rtt / 2.0 + (netNow() - m.seen)));
+            CCPoint lp(m.x + m.vx * ahead, m.y + m.vy * ahead);
+            CCPoint sp = levelToScreen(lp);
+            CCPoint edge = levelToScreen(CCPoint(lp.x + size / 2.f, lp.y));
             float rad = std::max(ccpDistance(sp, edge), 4.f);
             f->dot->drawCircle(sp, rad, ccColor4F{1.f, 0.55f, 0.1f, 0.9f}, 1.5f, ccColor4F{1.f, 1.f, 1.f, 1.f}, 24);
             auto& lbl = f->nameLabels[id];
@@ -653,7 +677,7 @@ class $modify(CoopPlayLayer, PlayLayer) {
             f->sendTimer -= dt;
             if (f->sendTimer <= 0.f) { // let everyone else advance up to here
                 g_ses.sendWatermark(g_lastSnap);
-                f->sendTimer = 1.f / 90.f;
+                f->sendTimer = 1.f / 60.f;
             }
             if (g_ses.killRequest) {
                 g_ses.killRequest = false;
@@ -663,9 +687,11 @@ class $modify(CoopPlayLayer, PlayLayer) {
                 }
             }
         } else {
-            int allowed = g_ses.allowedTicks((int)m_gameState.m_currentProgress);
-            f->waitTime = (allowed <= 0 && m_player1 && !m_player1->m_isDead) ? f->waitTime + dt : 0.f;
+            bool waiting = g_ses.estimateMainTick(netNow()) < 0;
+            f->waitTime = waiting ? f->waitTime + dt : 0.f;
             if (f->waitTime > 0.6f) showInfo(fmt::format("Waiting for {}...", g_ses.nameOf(g_ses.mainId())), 0.3f);
+            if (f->label) f->label->setString(fmt::format("Online Co-op: {}  -  you: {}  -  ping {} ms", kModes[std::clamp(f->mode, 0, kModeCount - 1)].name,
+                                                          coopnet::roleName(f->role), (int)(g_ses.rtt * 1000)).c_str());
         }
         if (!f->ownDot) {
             f->dot->clear();
@@ -828,7 +854,9 @@ class $modify(CoopPlayLayer, PlayLayer) {
         auto f = m_fields.self();
         f->dotDead = true;
         if (f->online) { g_ses.sendKill((int)m_gameState.m_currentProgress); flushNet(); }
+        g_allowDeath = true;
         this->destroyPlayer(m_player1, hit);
+        g_allowDeath = false;
     }
 
     // What the bot sees: obstacles near the screen, their speed, the view's motion, portals.
@@ -986,6 +1014,8 @@ class $modify(CoopPlayLayer, PlayLayer) {
 
         f->resumeSnap = false;
         CCPoint dotPos = screenToLevel(f->dotScreen);
+        if (f->havePrevDot) f->prevDot = f->curDot;
+        f->curDot = dotPos;
         // the mouse touching a blue teleport portal comes out of its orange one
         if (!placed && f->tpCooldown <= 0.f) {
             float h = (float)setting<int64_t>("dot-size") / 2.f;
@@ -1029,10 +1059,12 @@ class $modify(CoopPlayLayer, PlayLayer) {
             state = 3 + std::min(2, (int)((f->stillTime / stillLimit - 0.4f) / 0.2f));
         drawDot(dotPos, size, state); // every frame: the screen can flip or rotate any time
         if (f->online) {
+            f->havePrevDot = true;
             drawRemoteMice();
             f->sendTimer -= dt;
             if (f->sendTimer <= 0.f) {
-                g_ses.sendMouse((int)m_gameState.m_currentProgress, dotPos.x, dotPos.y);
+                CCPoint v = f->havePrevDot && dt > 0.f ? (dotPos - f->prevDot) * (1.f / dt) : CCPoint(0, 0);
+                g_ses.sendMouse((int)m_gameState.m_currentProgress, dotPos.x, dotPos.y, v.x, v.y);
                 f->sendTimer = 1.f / 60.f;
             }
         }

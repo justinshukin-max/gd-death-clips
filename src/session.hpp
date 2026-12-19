@@ -58,7 +58,7 @@ struct Snap {
 
 struct MousePos {
     int attempt = -1, tick = 0;
-    float x = 0, y = 0;
+    float x = 0, y = 0, vx = 0, vy = 0;
     double seen = 0;
     std::string name;
 };
@@ -117,6 +117,32 @@ public:
     std::vector<std::string> subs, unsubs;
 
     double lastHello = -100, lastState = -100, lastSeenHost = 0;
+
+    // latency: ping to the main player, and the main player's clock
+    double rtt = 0.12;            // round trip, seconds (measured)
+    int lastWTick = -1;           // newest tick the main player reported
+    double lastWTime = 0;         // when it arrived
+    int pingSeq = 0;
+    double pingSentAt[16] = {};
+    double lastPing = -100;
+    // where the main player is right now (their tick), guessed from the last report + half the ping
+    int estimateMainTick(double now) const {
+        if (lastWTick < 0) return -1;
+        return lastWTick + (int)((now - lastWTime + rtt / 2.0) * 240.0);
+    }
+    void ping(double now) {
+        if (code.empty() || myRole() == RoleMain || now - lastPing < 0.5) return;
+        lastPing = now;
+        pingSeq = (pingSeq + 1) & 15;
+        pingSentAt[pingSeq] = now;
+        send("P " + myId + " " + std::to_string(pingSeq));
+    }
+    // snapshots up to this tick (for smooth correction)
+    std::vector<Snap> snapsUpTo(int tick) {
+        std::vector<Snap> v;
+        while (!snaps.empty() && snaps.front().tick <= tick) { v.push_back(snaps.front()); snaps.pop_front(); }
+        return v;
+    }
 
     // ---------- helpers ----------
     std::string roomTopic() const { return kBase + "r/" + code; }
@@ -254,6 +280,7 @@ public:
     void resetGame() {
         attempt = 0;
         watermark = -1;
+        lastWTick = -1;
         mainDeathTick = -1;
         resetQueued = false;
         inputs.clear();
@@ -308,9 +335,9 @@ public:
     void sendQuit() { send("Q " + myId); }
 
     // ---------- gameplay: mouse / followers ----------
-    void sendMouse(int tick, float x, float y) {
-        char buf[160];
-        std::snprintf(buf, sizeof buf, "M %s %d %d %.2f %.2f", myId.c_str(), attempt, tick, x, y);
+    void sendMouse(int tick, float x, float y, float vx = 0, float vy = 0) {
+        char buf[200];
+        std::snprintf(buf, sizeof buf, "M %s %d %d %.2f %.2f %.1f %.1f", myId.c_str(), attempt, tick, x, y, vx, vy);
         send(buf);
     }
     void sendKill(int tick) { send("K " + myId + " " + std::to_string(attempt) + " " + std::to_string(tick)); }
@@ -335,11 +362,13 @@ public:
         resetQueued = false;
         attempt = queuedAttempt;
         watermark = -1;
+        lastWTick = -1;
         mainDeathTick = -1;
         inputs.clear();
         snaps.clear();
         mice.clear();
         applyEarly();
+        if (watermark >= 0) { lastWTick = watermark; lastWTime = earlyTime; }
         return true;
     }
 
@@ -454,7 +483,7 @@ public:
                 // messages for the next attempt can arrive before we restarted: keep them
                 if (a == queuedAttempt) {
                     if (t == 'I') { Input ip; int d, p1; in >> ip.tick >> d >> ip.button >> p1; ip.down = d; ip.p1 = p1; pendingNext.push_back(ip); }
-                    else if (t == 'W') { Snap s; in >> s.tick >> s.x >> s.y >> s.yv >> s.rot; pendingWater = std::max(pendingWater, s.tick); pendingSnaps.push_back(s); }
+                    else if (t == 'W') { Snap s; in >> s.tick >> s.x >> s.y >> s.yv >> s.rot; if (s.tick > pendingWater) earlyTime = now; pendingWater = std::max(pendingWater, s.tick); pendingSnaps.push_back(s); }
                 }
                 if (a != attempt) return;
             }
@@ -469,6 +498,7 @@ public:
                 Snap s;
                 in >> s.tick >> s.x >> s.y >> s.yv >> s.rot;
                 watermark = std::max(watermark, s.tick);
+                if (s.tick > lastWTick) { lastWTick = s.tick; lastWTime = now; }
                 snaps.push_back(s);
                 if (snaps.size() > 2000) snaps.pop_front();
             } else if (t == 'D') {
@@ -477,9 +507,22 @@ public:
         } else if (t == 'M') {
             MousePos m;
             in >> m.attempt >> m.tick >> m.x >> m.y;
+            if (!(in >> m.vx >> m.vy)) { m.vx = 0; m.vy = 0; }
             m.seen = now;
             m.name = nameOf(from);
             if (m.attempt == attempt) mice[from] = m;
+        } else if (t == 'P') {
+            int seq = 0;
+            in >> seq;
+            if (myRole() == RoleMain) send("O " + myId + " " + from + " " + std::to_string(seq));
+        } else if (t == 'O') {
+            std::string to; int seq = 0;
+            in >> to >> seq;
+            if (to == myId && seq >= 0 && seq < 16 && pingSentAt[seq] > 0) {
+                double r = now - pingSentAt[seq];
+                if (r > 0 && r < 3) rtt = rtt * 0.7 + r * 0.3;
+                pingSentAt[seq] = 0;
+            }
         } else if (t == 'K') {
             int a = 0;
             in >> a;
@@ -501,6 +544,7 @@ private:
     std::vector<Input> pendingNext;
     std::vector<Snap> pendingSnaps;
     int pendingWater = -1;
+    double earlyTime = 0;
 };
 
 } // namespace coopnet
