@@ -16,6 +16,7 @@
 #include <Geode/binding/TeleportPortalObject.hpp>
 #include "projection.hpp"
 #include "mqtt.hpp"
+#include "direct.hpp"
 #include "session.hpp"
 #include "bot.hpp"
 
@@ -70,6 +71,7 @@ static bool g_coopPress = false;  // inside the Co-op button's own onPlay call
 // Rooms and sync go through a free public MQTT server (see mqtt.cpp / session.hpp).
 static coopnet::Mqtt* g_net = nullptr;
 static coopnet::Session g_ses;
+static coopnet::Direct* g_direct = nullptr; // straight to the other players' computers
 static bool g_nextOnline = false;  // the level about to open is an online game
 static bool g_nextBot = false;     // the level about to open has the cursor bot as player 2
 static bool g_onlineRun = false;   // the current level is an online game
@@ -109,16 +111,37 @@ static void ensureNet() {
     // If this game closes or crashes, the server removes our room from the list by itself.
     g_net->start({{"broker.emqx.io", 1883}, {"broker.hivemq.com", 1883}}, g_ses.myId,
                  coopnet::Session::listTopic(g_ses.myCode), "", true);
+    g_direct = new coopnet::Direct();
+    g_direct->start(g_ses.myId, {{"stun.l.google.com", 19302}, {"stun1.l.google.com", 19302}, {"stun.cloudflare.com", 3478}});
     g_ticker = NetTicker::create();
     g_ticker->retain();
     CCDirector::get()->getScheduler()->scheduleUpdateForTarget(g_ticker, 0, false);
 }
 
+// Game messages go straight to each player over the direct link when it's up. The
+// frequent ones (positions, ping) then skip the server; important ones (deaths,
+// restarts, start, room changes) go both ways so they always arrive.
+static bool allDirect() {
+    if (!g_direct) return false;
+    for (auto const& p : g_ses.peers)
+        if (p.id != g_ses.myId && !g_direct->linked(p.id)) return false;
+    return g_ses.peers.size() > 1;
+}
 static void flushNet() {
     if (!g_net) return;
     for (auto& f : g_ses.subs) g_net->subscribe(f);
     for (auto& f : g_ses.unsubs) g_net->unsubscribe(f);
-    for (auto& o : g_ses.out) g_net->publish(o.topic, o.payload, o.retain);
+    bool direct = allDirect();
+    for (auto& o : g_ses.out) {
+        bool room = g_ses.inRoom() && o.topic == g_ses.roomTopic() && !o.payload.empty();
+        if (room && g_direct)
+            for (auto const& p : g_ses.peers)
+                if (p.id != g_ses.myId) g_direct->sendTo(p.id, o.payload);
+        char t = room ? o.payload[0] : 0;
+        bool fast = t == 'W' || t == 'M' || t == 'P' || t == 'O' || t == 'I';
+        if (room && fast && direct) continue; // already sent directly
+        g_net->publish(o.topic, o.payload, o.retain);
+    }
     g_ses.subs.clear();
     g_ses.unsubs.clear();
     g_ses.out.clear();
@@ -132,6 +155,16 @@ static void pumpNet() {
     if (!g_net) return;
     double now = netNow();
     for (auto& m : g_net->drain()) g_ses.handle(m.topic, m.payload, now);
+    if (g_direct) {
+        if (g_ses.inRoom())
+            for (auto& [from, payload] : g_direct->drain()) g_ses.handle(g_ses.roomTopic(), payload, now);
+        else g_direct->drain();
+        g_ses.myCands = g_direct->candidates();
+        for (auto const& [id, c] : g_ses.peerCands) g_direct->setPeer(id, c);
+        // the direct ping is the real one when linked
+        std::string mid = g_ses.mainId();
+        if (!mid.empty() && mid != g_ses.myId && g_direct->ping(mid) > 0) g_ses.rtt = g_direct->ping(mid);
+    }
     g_ses.tick(now);
     if (g_onlineRun && g_follower) g_ses.ping(now);
     flushNet();

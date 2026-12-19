@@ -7,7 +7,7 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 project(MouseCoop VERSION 1.0.0)
 add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
 
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/mqtt.cpp)
+add_library(${PROJECT_NAME} SHARED src/main.cpp src/mqtt.cpp src/direct.cpp)
 if (WIN32)
     target_link_libraries(${PROJECT_NAME} ws2_32)
 endif()
@@ -20,4 +20,4 @@ add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 setup_geode_mod(${PROJECT_NAME})
 # the network file uses Winsock 2 directly; keep Geode's precompiled header (old winsock) out of it
-set_source_files_properties(src/mqtt.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(src/mqtt.cpp src/direct.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)

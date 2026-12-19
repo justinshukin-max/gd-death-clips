@@ -118,6 +118,10 @@ public:
 
     double lastHello = -100, lastState = -100, lastSeenHost = 0;
 
+    // direct connection: our addresses, and everyone else's
+    std::string myCands;
+    std::map<std::string, std::string> peerCands;
+
     // latency: ping to the main player, and the main player's clock
     double rtt = 0.12;            // round trip, seconds (measured)
     int lastWTick = -1;           // newest tick the main player reported
@@ -242,6 +246,7 @@ public:
     void hello(double now) {
         if (code.empty()) return;
         send("H " + myId + " " + myName);
+        if (!myCands.empty()) send("C " + myId + " " + myCands);
         lastHello = now;
     }
 
@@ -511,6 +516,10 @@ public:
             m.seen = now;
             m.name = nameOf(from);
             if (m.attempt == attempt) mice[from] = m;
+        } else if (t == 'C') {
+            std::string c;
+            in >> c;
+            if (!c.empty()) peerCands[from] = c;
         } else if (t == 'P') {
             int seq = 0;
             in >> seq;
