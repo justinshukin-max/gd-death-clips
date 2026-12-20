@@ -1,0 +1,49 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "jim.more-demons",
+	"name": "More Demons",
+	"version": "v1.0.0",
+	"developer": "Jim",
+	"description": "20 new demon difficulties above Extreme Demon, from the Demonlist and the Impossible Levels List, plus estimated difficulties for unrated levels.",
+	"dependencies": {
+		"geode.node-ids": ">=v1.1.0"
+	},
+	"resources": {
+		"sprites": ["resources/*.png"]
+	},
+	"settings": {
+		"show-tiers": {
+			"type": "bool",
+			"name": "Show New Demon Tiers",
+			"description": "Replace the face of levels on the Demonlist (top 150) and the Impossible Levels List with one of the 20 new demon tiers.",
+			"default": true
+		},
+		"use-demonlist": {
+			"type": "bool",
+			"name": "Use the Demonlist",
+			"description": "Give tiers 1-12 to levels in the Pointercrate Demonlist top 150.",
+			"default": true
+		},
+		"use-ill": {
+			"type": "bool",
+			"name": "Use the Impossible Levels List",
+			"description": "Give tiers 13-20 to levels on the Impossible Levels List.",
+			"default": true
+		},
+		"show-estimates": {
+			"type": "bool",
+			"name": "Estimate Unrated Levels",
+			"description": "Show an estimated difficulty face (marked EST) on levels with no rating.",
+			"default": true
+		},
+		"analyze-levels": {
+			"type": "bool",
+			"name": "Read Level Contents",
+			"description": "When you open an unrated level, read its spikes, orbs, portals, speed and length to improve the estimate. Without this the estimate uses only the stars the creator requested.",
+			"default": true
+		}
+	}
+}
